@@ -305,7 +305,7 @@ curl -X GET http://localhost:40114/olla/models/llama3.2:latest
 
 Models are discovered automatically from healthy endpoints:
 
-1. **Discovery Interval**: Every 5 minutes (configurable)
+1. **Discovery Schedule**: 5s after the last change on an endpoint, then 10s, 20s, 30s, 40s, 50s and 60s while nothing changes, staying at 60s (fixed); a forced refresh restarts at 5s
 2. **Discovery Timeout**: 30 seconds per endpoint
 3. **Concurrent Workers**: 5 workers for parallel discovery
 4. **Retry Policy**: 3 attempts with exponential backoff

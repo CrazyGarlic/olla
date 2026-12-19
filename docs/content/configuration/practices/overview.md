@@ -422,7 +422,6 @@ Optimise discovery frequency:
 discovery:
   model_discovery:
     enabled: true
-    interval: 5m  # Not too frequent
     concurrent_workers: 5  # Parallel discovery
 ```
 

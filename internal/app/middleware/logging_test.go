@@ -12,7 +12,7 @@ import (
 	"github.com/thushan/olla/internal/logger"
 )
 
-func TestCombinedLoggingMiddleware_RequestIDAndContext(t *testing.T) {
+func TestEnhancedLoggingMiddleware(t *testing.T) {
 	// Create a mock styled logger
 	mockLogger := &mockStyledLogger{}
 
@@ -40,7 +40,7 @@ func TestCombinedLoggingMiddleware_RequestIDAndContext(t *testing.T) {
 	})
 
 	// Create the middleware
-	middleware := CombinedLoggingMiddleware(mockLogger)
+	middleware := EnhancedLoggingMiddleware(mockLogger)
 	handler := middleware(testHandler)
 
 	// Create a test request
@@ -71,7 +71,7 @@ func TestCombinedLoggingMiddleware_RequestIDAndContext(t *testing.T) {
 	}
 }
 
-func TestCombinedLoggingMiddleware_BasicPassthrough(t *testing.T) {
+func TestAccessLoggingMiddleware(t *testing.T) {
 	// Create a mock styled logger
 	mockLogger := &mockStyledLogger{}
 
@@ -82,7 +82,7 @@ func TestCombinedLoggingMiddleware_BasicPassthrough(t *testing.T) {
 	})
 
 	// Create the middleware
-	middleware := CombinedLoggingMiddleware(mockLogger)
+	middleware := AccessLoggingMiddleware(mockLogger)
 	handler := middleware(testHandler)
 
 	// Create a test request
@@ -105,34 +105,6 @@ func TestCombinedLoggingMiddleware_BasicPassthrough(t *testing.T) {
 	expectedBody := "access log test"
 	if rr.Body.String() != expectedBody {
 		t.Errorf("Expected body %q, got %q", expectedBody, rr.Body.String())
-	}
-}
-
-// TestCombinedLoggingMiddleware_UsesInjectedLogger is the regression test for
-// the console and access records silently going through slog.Default()
-// instead of the styledLogger passed in - a configured logger (level, theme,
-// output target) would have no effect on request logging.
-func TestCombinedLoggingMiddleware_UsesInjectedLogger(t *testing.T) {
-	var buf strings.Builder
-	injected := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	mockLogger := &mockStyledLogger{underlying: injected}
-
-	handler := CombinedLoggingMiddleware(mockLogger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	// A plain path outside /api/, /olla/ and /internal/ so neither quiet gate
-	// fires and both records use their loud (non-abbreviated) message.
-	req := httptest.NewRequest("GET", "/hello", nil)
-	rr := httptest.NewRecorder()
-	handler.ServeHTTP(rr, req)
-
-	out := buf.String()
-	if !strings.Contains(out, "Request started") || !strings.Contains(out, "Request completed") {
-		t.Errorf("expected both console lifecycle records on the injected logger, got: %q", out)
-	}
-	if !strings.Contains(out, "Access log") {
-		t.Errorf("expected the access log record on the injected logger, got: %q", out)
 	}
 }
 
@@ -370,10 +342,10 @@ func TestSanitiseRequestID(t *testing.T) {
 	}
 }
 
-// TestCombinedLoggingMiddleware_InvalidRequestIDReplacedWithGenerated verifies
+// TestEnhancedLoggingMiddleware_InvalidRequestIDReplacedWithGenerated verifies
 // that a request carrying an X-Request-ID containing CRLF does not propagate the
 // injected value into the response or context; instead a fresh ID is generated.
-func TestCombinedLoggingMiddleware_InvalidRequestIDReplacedWithGenerated(t *testing.T) {
+func TestEnhancedLoggingMiddleware_InvalidRequestIDReplacedWithGenerated(t *testing.T) {
 	t.Parallel()
 
 	mockLogger := &mockStyledLogger{}
@@ -390,7 +362,7 @@ func TestCombinedLoggingMiddleware_InvalidRequestIDReplacedWithGenerated(t *test
 		w.WriteHeader(http.StatusOK)
 	})
 
-	mw := CombinedLoggingMiddleware(mockLogger)(handler)
+	mw := EnhancedLoggingMiddleware(mockLogger)(handler)
 
 	req := httptest.NewRequest(http.MethodGet, "/internal/health", nil)
 	req.Header.Set("X-Request-ID", "ok\r\nX-Injected: evil")
@@ -407,9 +379,9 @@ func TestCombinedLoggingMiddleware_InvalidRequestIDReplacedWithGenerated(t *test
 	}
 }
 
-// TestCombinedLoggingMiddleware_ValidRequestIDPreserved verifies that a clean
+// TestEnhancedLoggingMiddleware_ValidRequestIDPreserved verifies that a clean
 // inbound X-Request-ID is echoed in the response header unchanged.
-func TestCombinedLoggingMiddleware_ValidRequestIDPreserved(t *testing.T) {
+func TestEnhancedLoggingMiddleware_ValidRequestIDPreserved(t *testing.T) {
 	t.Parallel()
 
 	mockLogger := &mockStyledLogger{}
@@ -418,7 +390,7 @@ func TestCombinedLoggingMiddleware_ValidRequestIDPreserved(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	mw := CombinedLoggingMiddleware(mockLogger)(handler)
+	mw := EnhancedLoggingMiddleware(mockLogger)(handler)
 
 	const cleanID = "my-clean-request-id-abc123"
 	req := httptest.NewRequest(http.MethodGet, "/internal/health", nil)
@@ -433,9 +405,7 @@ func TestCombinedLoggingMiddleware_ValidRequestIDPreserved(t *testing.T) {
 }
 
 // Mock styled logger for testing
-type mockStyledLogger struct {
-	underlying *slog.Logger
-}
+type mockStyledLogger struct{}
 
 func (m *mockStyledLogger) Debug(msg string, args ...any)                                {}
 func (m *mockStyledLogger) Info(msg string, args ...any)                                 {}
@@ -452,12 +422,7 @@ func (m *mockStyledLogger) ErrorWithEndpoint(msg string, endpoint string, args .
 func (m *mockStyledLogger) InfoHealthy(msg string, endpoint string, args ...any)         {}
 func (m *mockStyledLogger) InfoHealthStatus(msg string, name string, status domain.EndpointStatus, args ...any) {
 }
-func (m *mockStyledLogger) GetUnderlying() *slog.Logger {
-	if m.underlying != nil {
-		return m.underlying
-	}
-	return slog.Default()
-}
+func (m *mockStyledLogger) GetUnderlying() *slog.Logger                                         { return slog.Default() }
 func (m *mockStyledLogger) WithRequestID(requestID string) logger.StyledLogger                  { return m }
 func (m *mockStyledLogger) InfoConfigChange(oldName, newName string)                            {}
 func (m *mockStyledLogger) WithAttrs(attrs ...slog.Attr) logger.StyledLogger                    { return m }
@@ -465,90 +430,3 @@ func (m *mockStyledLogger) With(args ...any) logger.StyledLogger                
 func (m *mockStyledLogger) InfoWithContext(msg string, endpoint string, ctx logger.LogContext)  {}
 func (m *mockStyledLogger) WarnWithContext(msg string, endpoint string, ctx logger.LogContext)  {}
 func (m *mockStyledLogger) ErrorWithContext(msg string, endpoint string, ctx logger.LogContext) {}
-
-// TestAccessLogLevel pins the level the access log resolves to per outcome.
-// The access log is the operator's audit record, so it must NOT quiet proxy
-// traffic: a proxy success now logs at Info (the regression this test guards
-// against is the proxy-success-quieting that previously demoted it to Debug),
-// and a proxy 4xx/5xx stays at Info. Only successful /internal/ polling is
-// demoted to Debug. See accessLogLevel / isQuietAccessOutcome in logging.go.
-//
-// Note on 5xx mapping: accessLogLevel is intentionally binary (Debug for
-// routine traffic, Info otherwise). Promoting 5xx to Warn/Error is a
-// behaviour change beyond this fix's scope; the operator-visible requirement
-// is "loud at default verbosity", which Info already satisfies.
-func TestAccessLogLevel(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name   string
-		method string
-		path   string
-		status int
-		want   slog.Level
-	}{
-		// Proxy traffic: never quietened in the access log. Success is the
-		// audit-worthy outcome the security-practices doc relies on.
-		{"proxy success", http.MethodPost, "/olla/proxy/v1/chat/completions", http.StatusOK, slog.LevelInfo},
-		{"proxy not modified", http.MethodGet, "/olla/proxy/v1/models", http.StatusNotModified, slog.LevelInfo},
-		{"proxy server error", http.MethodPost, "/olla/proxy/v1/chat/completions", http.StatusInternalServerError, slog.LevelInfo},
-		{"proxy client error", http.MethodPost, "/olla/proxy/v1/chat/completions", http.StatusBadRequest, slog.LevelInfo},
-		{"/api/ proxy success", http.MethodPost, "/api/chat", http.StatusOK, slog.LevelInfo},
-
-		// /internal/ polling: still demoted when routine.
-		{"internal poll success", http.MethodGet, "/internal/health", http.StatusOK, slog.LevelDebug},
-		{"internal poll not modified", http.MethodGet, "/internal/health", http.StatusNotModified, slog.LevelDebug},
-		{"internal poll not found", http.MethodGet, "/internal/health", http.StatusNotFound, slog.LevelInfo},
-		{"internal poll server error", http.MethodGet, "/internal/status", http.StatusInternalServerError, slog.LevelInfo},
-		{"internal poll forbidden", http.MethodGet, "/internal/ui/", http.StatusForbidden, slog.LevelInfo},
-		// Non-GET/HEAD under /internal/ is never routine polling.
-		{"internal POST success", http.MethodPost, "/internal/status", http.StatusOK, slog.LevelInfo},
-
-		// Everything else logs at Info.
-		{"non-proxy non-internal success", http.MethodGet, "/version", http.StatusOK, slog.LevelInfo},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got := accessLogLevel(tc.method, tc.path, tc.status)
-			if got != tc.want {
-				t.Errorf("accessLogLevel(%q, %q, %d) = %v, want %v",
-					tc.method, tc.path, tc.status, got, tc.want)
-			}
-		})
-	}
-}
-
-// TestConsolePollOutcomeStillQuietsProxy pins the invariant that the console
-// log path (isQuietPollOutcome) is SEPARATE from the access log and still
-// quietens proxy traffic regardless of status. The console has dedicated
-// proxy-handler logging of its own; do not let access-log fixes leak across.
-func TestConsolePollOutcomeStillQuietsProxy(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name   string
-		method string
-		path   string
-		status int
-		want   bool
-	}{
-		{"proxy success quieted on console", http.MethodPost, "/olla/proxy/v1/chat/completions", http.StatusOK, true},
-		{"proxy 500 still quieted on console", http.MethodPost, "/olla/proxy/v1/chat/completions", http.StatusInternalServerError, true},
-		{"internal poll success quieted", http.MethodGet, "/internal/health", http.StatusOK, true},
-		{"internal poll 500 not quieted", http.MethodGet, "/internal/status", http.StatusInternalServerError, false},
-		{"non-proxy non-internal not quieted", http.MethodGet, "/version", http.StatusOK, false},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got := isQuietPollOutcome(tc.method, tc.path, tc.status)
-			if got != tc.want {
-				t.Errorf("isQuietPollOutcome(%q, %q, %d) = %v, want %v",
-					tc.method, tc.path, tc.status, got, tc.want)
-			}
-		})
-	}
-}

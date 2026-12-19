@@ -9,6 +9,7 @@ import (
 	"github.com/thushan/olla/internal/adapter/balancer"
 	"github.com/thushan/olla/internal/adapter/metrics"
 	"github.com/thushan/olla/internal/adapter/proxy"
+	"github.com/thushan/olla/internal/adapter/proxy/slots"
 	"github.com/thushan/olla/internal/adapter/registry/profile"
 	"github.com/thushan/olla/internal/config"
 	"github.com/thushan/olla/internal/core/domain"
@@ -29,6 +30,7 @@ const (
 type ProxyServiceWrapper struct {
 	config       *config.ProxyConfig
 	proxyService ports.ProxyService
+	slots        *slots.Table // slot-aware dispatch table; forwarded to the proxy engine in Start()
 	loadBalancer domain.EndpointSelector
 	// stickyWrapper is non-nil when sticky sessions are enabled; held separately
 	// so Stop() can shut down its background goroutine.
@@ -145,6 +147,8 @@ func (s *ProxyServiceWrapper) Start(ctx context.Context) error {
 		return fmt.Errorf("failed to create proxy service: %w", err)
 	}
 
+	s.assignSlotTable()
+
 	s.logger.Info("Proxy service initialised",
 		"engine", s.config.Engine,
 		"profile", s.config.Profile,
@@ -160,6 +164,13 @@ func (s *ProxyServiceWrapper) Start(ctx context.Context) error {
 // to add a no-op method.
 type cleanupable interface {
 	Cleanup()
+}
+
+// slotSetter is the optional interface a proxy engine implements to receive the
+// slot-aware dispatch table. Type-asserting keeps it out of ports.ProxyService,
+// so engines that do not need slots are unaffected.
+type slotSetter interface {
+	SetSlotTable(*slots.Table)
 }
 
 // Stop gracefully shuts down the proxy service
@@ -271,6 +282,25 @@ func (a *endpointRepositoryAdapter) UpdateEndpointStatus(ctx context.Context, en
 // SetStatsService sets the stats service dependency
 func (s *ProxyServiceWrapper) SetStatsService(statsService *StatsService) {
 	s.statsService = statsService
+}
+
+// assignSlotTable hands the slot table to the proxy engine when it can take one,
+// so selection waits for a free slot. Skipped silently when the engine does not
+// implement the optional interface, keeping engines that need no slots unchanged.
+func (s *ProxyServiceWrapper) assignSlotTable() {
+	if s.slots == nil {
+		return
+	}
+	if ss, ok := s.proxyService.(slotSetter); ok {
+		ss.SetSlotTable(s.slots)
+	}
+}
+
+// SetSlotTable wires the slot-aware dispatch table. Call it before Start so the
+// field is set before the proxy engine is created; Start() forwards it to the
+// engine when it supports slots.
+func (s *ProxyServiceWrapper) SetSlotTable(t *slots.Table) {
+	s.slots = t
 }
 
 // SetDiscoveryService sets the discovery service dependency

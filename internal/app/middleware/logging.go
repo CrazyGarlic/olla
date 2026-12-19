@@ -55,104 +55,14 @@ func sanitiseRequestID(id string) string {
 func IsProxyRequest(path string) bool {
 	// checks for proxy prefixes
 	// /olla/ is the main proxy prefix
+	//
+	// /v1/ counts too. OpenAI traffic is proxied at the root, and without this
+	// the middleware treats those as ordinary requests and logs them at info on
+	// both entry and exit. That would put three records on the wire for one
+	// proxied request instead of exactly one.
 	return strings.Contains(path, constants.DefaultOllaProxyPathPrefix) ||
+		strings.HasPrefix(path, "/v1/") ||
 		(strings.HasPrefix(path, "/api/") && !strings.HasPrefix(path, "/api/v0/")) // /api/v0/ is internal
-}
-
-// internalPathPrefix is where the admin dashboard's status/health/stats polls
-// land. An open dashboard tab polls several of these every few seconds; at
-// info level that floods both the console log and the dedicated access log
-// with traffic that carries no operational signal, so successful polling is
-// demoted to debug alongside the existing proxy hot-path treatment. A 404,
-// wrong-method request, 5xx, or repeated 403 under /internal/ (e.g. the
-// dashboard's access-control gate being probed) must never be swallowed by
-// this, so quieting is conditioned on outcome, not just path — see
-// isQuietPollOutcome.
-const internalPathPrefix = "/internal/"
-
-// isInternalPollMethod reports whether method is one a polling GET/HEAD
-// client would use. Anything else (POST, PUT, DELETE, ...) against
-// /internal/ is never routine polling traffic and must always log normally.
-func isInternalPollMethod(method string) bool {
-	return method == http.MethodGet || method == http.MethodHead
-}
-
-// isQuietPollRoute reports whether path/method belongs to a route whose
-// traffic is presumptively routine and high-frequency, for the PRE-request
-// log line where the response status does not exist yet: the proxy hot path
-// (already unconditionally demoted) plus a GET/HEAD request under /internal/.
-// This is deliberately optimistic — chosen approach (b): quiet the
-// pre-request line by method/path alone, and let the post-request line
-// (isQuietPollOutcome) apply the real, status-aware gate. The alternative,
-// deferring the pre-request decision entirely to the post-request call,
-// would mean either logging every dashboard poll's "started" line at Info
-// (reintroducing the flood this exists to prevent) or logging it at Debug
-// unconditionally including for non-GET/HEAD internal requests, which is a
-// worse trade for a line that carries no status/duration/diagnostic value
-// anyway. The "completed" line below is the one that must never hide a
-// real problem, and it does not depend on this pre-request line's decision.
-func isQuietPollRoute(method, path string) bool {
-	return IsProxyRequest(path) || (isInternalPollMethod(method) && strings.HasPrefix(path, internalPathPrefix))
-}
-
-// isQuietPollOutcome is the authoritative, status-aware gate applied once
-// the response is known: the POST-request log line and the single access-log
-// line both use this, not isQuietPollRoute. A /internal/ request is only
-// treated as quiet polling traffic when it is GET/HEAD AND the response was
-// 2xx or 304 — anything else (404, 4xx, 5xx, or a non-GET/HEAD method that
-// happened to succeed) logs at its normal level regardless of path, so a
-// probed dashboard access-control 403, a wrong-route 404, or a 500 is never
-// invisible at the default Info level just because it lives under /internal/.
-func isQuietPollOutcome(method, path string, status int) bool {
-	if IsProxyRequest(path) {
-		return true
-	}
-	if !isInternalPollMethod(method) || !strings.HasPrefix(path, internalPathPrefix) {
-		return false
-	}
-	return (status >= 200 && status < 300) || status == http.StatusNotModified
-}
-
-// isQuietAccessOutcome is the access-log analogue of isQuietPollOutcome.
-// The access log is the operator's audit record of every request that hit
-// Olla, so unlike the console path it must NOT quiet proxy traffic: a proxy
-// success is the audit-worthy outcome the security-practices doc promises to
-// record at the default Info level, and a proxy 4xx/5xx must never disappear
-// into Debug. Only the dashboard's own /internal/ polling surface is
-// routine enough to demote, and even then only for GET/HEAD + 2xx/304:
-// a 404, 403, 5xx, or non-GET/HEAD method under /internal/ stays loud so a
-// probed access-control gate or failing handler is visible at Info. The
-// console path (isQuietPollOutcome) intentionally still quiets proxy traffic
-// regardless of status because the console has dedicated proxy-handler
-// logging; do not unify the two.
-func isQuietAccessOutcome(method, path string, status int) bool {
-	if !isInternalPollMethod(method) || !strings.HasPrefix(path, internalPathPrefix) {
-		return false
-	}
-	return (status >= 200 && status < 300) || status == http.StatusNotModified
-}
-
-// accessLogLevel resolves the slog level the access log should emit at for a
-// given outcome, applying the status-aware isQuietAccessOutcome gate. Factored
-// out as a pure function so the level table is testable directly without a
-// capturing slog handler.
-func accessLogLevel(method, path string, status int) slog.Level {
-	if isQuietAccessOutcome(method, path, status) {
-		return slog.LevelDebug
-	}
-	return slog.LevelInfo
-}
-
-// consoleLogParams resolves the level and message the console log lines
-// (request started/completed) should use for a given quiet gate result.
-// Factored out so the pre- and post-request blocks share one place that
-// decides "quiet => Debug with the terse message, otherwise Info with the
-// operator-facing one" instead of each spelling out its own if/else.
-func consoleLogParams(quiet bool, quietMsg, loudMsg string) (slog.Level, string) {
-	if quiet {
-		return slog.LevelDebug, quietMsg
-	}
-	return slog.LevelInfo, loudMsg
 }
 
 // responseWriter wraps http.ResponseWriter to capture response size and status
@@ -200,95 +110,145 @@ func GetRequestID(ctx context.Context) string {
 	return ""
 }
 
-// CombinedLoggingMiddleware fuses the console log and the access log into a
-// single pass over the request. This used to be two separate middlewares
-// chained together, which meant every request built two responseWriter
-// wrappers, read time.Now() twice and derived the request ID twice for no
-// behavioural benefit, since both wrappers observed the same status/size. This
-// wraps once, times once, and feeds both log outputs from that single pass.
-//
-// The two outputs keep their independently-decided quiet gates -
-// isQuietPollOutcome for the console line, isQuietAccessOutcome for the access
-// line - see their doc comments for why they must not be unified: the access
-// log is the operator's audit record and must not go quiet on proxy traffic
-// the way the console line deliberately does.
-func CombinedLoggingMiddleware(styledLogger logger.StyledLogger) func(http.Handler) http.Handler {
+// EnhancedLoggingMiddleware adds request ID to logger context and logs request/response details
+func EnhancedLoggingMiddleware(styledLogger logger.StyledLogger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
 
-			// Captured once, up front: handlers on the dispatch path (e.g. the
-			// provider proxy handler) mutate r.URL.Path in place to strip the
-			// /olla/{provider}/ prefix before forwarding upstream. Re-reading
-			// r.URL.Path after next.ServeHTTP returns would see the stripped
-			// path, which no longer matches IsProxyRequest/isQuietPollOutcome's
-			// prefix checks - silently flipping every proxy request's post-log
-			// and access-log lines back to Info regardless of this gate.
-			path := r.URL.Path
-
+			// Get or create request ID. Validate the inbound value to prevent
+			// log injection via CR/LF or non-printable characters, and to cap
+			// the length so structured log fields stay bounded.
 			requestID := sanitiseRequestID(r.Header.Get(constants.HeaderXRequestID))
 			if requestID == "" {
 				requestID = util.GenerateRequestID()
 			}
 
+			// Calculate request size
 			requestSize := r.ContentLength
 			if requestSize < 0 {
 				requestSize = 0
 			}
 
+			// Add to context for propagation
 			ctx := context.WithValue(r.Context(), RequestIDKey, requestID)
-			baseLogger := styledLogger.GetUnderlying().With(constants.ContextRequestIdKey, requestID)
+
+			// Create a base logger with request ID. slog.With allocates; it runs
+			// regardless of level because the logger is stored in context for handlers
+			// that may log at any level. This is unavoidable and is not gated.
+			baseLogger := slog.Default().With(constants.ContextRequestIdKey, requestID)
 			ctx = context.WithValue(ctx, LoggerKey, baseLogger)
 
+			// Add to response header for client tracking
 			w.Header().Set("X-Olla-Request-ID", requestID)
 
+			// Wrap response writer to capture metrics
 			wrapped := &responseWriter{ResponseWriter: w, status: 200}
 
-			preQuiet := isQuietPollRoute(r.Method, path)
-			level, msg := consoleLogParams(preQuiet, "HTTP request started", "Request started")
-			if baseLogger.Enabled(ctx, level) {
-				baseLogger.Log(ctx, level, msg,
-					"method", r.Method,
-					"path", path,
-					"remote_addr", r.RemoteAddr,
-					"user_agent", r.UserAgent(),
-					"request_bytes", requestSize,
-					"request_size_formatted", formatBytes(requestSize),
-				)
+			// Gate field construction on whether the record will actually be emitted.
+			// On the proxy hot path at the default info level, Debug records are discarded
+			// by the handler — building the []any slice and calling formatBytes 2x per
+			// request is pure waste. Non-proxy requests log at Info, so they only pay the
+			// cost when info-level logging is actually enabled.
+			isProxy := IsProxyRequest(r.URL.Path)
+			if isProxy {
+				if baseLogger.Enabled(ctx, slog.LevelDebug) {
+					baseLogger.Debug("HTTP request started",
+						"method", r.Method,
+						"path", r.URL.Path,
+						"remote_addr", r.RemoteAddr,
+						"user_agent", r.UserAgent(),
+						"request_bytes", requestSize,
+						"request_size_formatted", formatBytes(requestSize),
+					)
+				}
+			} else {
+				if baseLogger.Enabled(ctx, slog.LevelInfo) {
+					baseLogger.Info("Request started",
+						"method", r.Method,
+						"path", r.URL.Path,
+						"remote_addr", r.RemoteAddr,
+						"user_agent", r.UserAgent(),
+						"request_bytes", requestSize,
+						"request_size_formatted", formatBytes(requestSize),
+					)
+				}
 			}
 
 			next.ServeHTTP(wrapped, r.WithContext(ctx))
 
 			duration := time.Since(start)
 
-			postQuiet := isQuietPollOutcome(r.Method, path, wrapped.status)
-			level, msg = consoleLogParams(postQuiet, "HTTP request completed", "Request completed")
-			if baseLogger.Enabled(ctx, level) {
-				baseLogger.Log(ctx, level, msg,
-					"method", r.Method,
-					"path", path,
-					"status", wrapped.status,
-					"duration_ms", duration.Milliseconds(),
-					"duration_formatted", duration.String(),
-					"request_bytes", requestSize,
-					"response_bytes", wrapped.size,
-					"size_flow", fmt.Sprintf("%s -> %s", formatBytes(requestSize), formatBytes(wrapped.size)),
-				)
+			if isProxy {
+				if baseLogger.Enabled(ctx, slog.LevelDebug) {
+					baseLogger.Debug("HTTP request completed",
+						"method", r.Method,
+						"path", r.URL.Path,
+						"status", wrapped.status,
+						"duration_ms", duration.Milliseconds(),
+						"duration_formatted", duration.String(),
+						"request_bytes", requestSize,
+						"response_bytes", wrapped.size,
+						"size_flow", fmt.Sprintf("%s -> %s", formatBytes(requestSize), formatBytes(wrapped.size)),
+					)
+				}
+			} else {
+				if baseLogger.Enabled(ctx, slog.LevelInfo) {
+					baseLogger.Info("Request completed",
+						"method", r.Method,
+						"path", r.URL.Path,
+						"status", wrapped.status,
+						"duration_ms", duration.Milliseconds(),
+						"duration_formatted", duration.String(),
+						"request_bytes", requestSize,
+						"response_bytes", wrapped.size,
+						"size_flow", fmt.Sprintf("%s -> %s", formatBytes(requestSize), formatBytes(wrapped.size)),
+					)
+				}
+			}
+		})
+	}
+}
+
+// AccessLoggingMiddleware provides structured access logging for detailed analysis
+func AccessLoggingMiddleware(styledLogger logger.StyledLogger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+
+			// Use existing request ID from context or create one
+			requestID := GetRequestID(r.Context())
+			if requestID == "" {
+				requestID = util.GenerateRequestID()
+				ctx := context.WithValue(r.Context(), RequestIDKey, requestID)
+				r = r.WithContext(ctx)
 			}
 
-			// Access log uses a plain (non-.With'd) logger since request_id is
-			// already an explicit field below - attaching it via .With() as well
-			// would double it up in the emitted record.
-			accessLogger := styledLogger.GetUnderlying()
+			// Calculate request size
+			requestSize := r.ContentLength
+			if requestSize < 0 {
+				requestSize = 0
+			}
+
+			wrapped := &responseWriter{ResponseWriter: w, status: 200}
+
+			next.ServeHTTP(wrapped, r)
+
+			duration := time.Since(start)
+
+			// Access logs route to a dedicated file handler (keyed by DefaultDetailedCookie).
+			// Build fields only when the handler is enabled to avoid allocating the
+			// format.RFC3339 string, redactQuery output, and the variadic slice on every
+			// request when the file sink is not configured.
+			baseLogger := slog.Default()
 			detailedCtx := context.WithValue(r.Context(), logger.DefaultDetailedCookie, true)
-			accessLevel := accessLogLevel(r.Method, path, wrapped.status)
-			if accessLogger.Enabled(detailedCtx, accessLevel) {
-				accessLogger.Log(detailedCtx, accessLevel, "Access log",
+			if baseLogger.Enabled(detailedCtx, slog.LevelInfo) {
+				baseLogger.InfoContext(detailedCtx, "Access log",
 					"timestamp", start.Format(time.RFC3339),
 					"request_id", requestID,
 					"remote_addr", r.RemoteAddr,
 					"method", r.Method,
-					"path", path,
+					"path", r.URL.Path,
 					"query", redactQuery(r.URL.RawQuery),
 					"status", wrapped.status,
 					"request_bytes", requestSize,

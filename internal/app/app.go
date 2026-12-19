@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/thushan/olla/internal/adapter/proxy/slots"
 	"github.com/thushan/olla/internal/app/services"
 	"github.com/thushan/olla/internal/config"
 	"github.com/thushan/olla/internal/logger"
@@ -40,6 +41,10 @@ func CreateAndStartServiceManager(ctx context.Context, cfg *config.Config, logge
 // registration followed by dependency injection. This pattern allows circular dependency
 // resolution and ensures services can reference each other without initialisation races.
 func registerServices(manager *services.ServiceManager, cfg *config.Config, logger logger.StyledLogger) error {
+	// One slot table shared by discovery (which learns each box's slots), the
+	// proxy (which waits for a free slot) and the status page (which reports it).
+	slotTable := slots.New()
+
 	statsService := services.NewStatsService(logger)
 	if err := manager.Register(statsService); err != nil {
 		return fmt.Errorf("failed to register stats service: %w", err)
@@ -98,12 +103,14 @@ func registerServices(manager *services.ServiceManager, cfg *config.Config, logg
 		if stats, err := registry.GetStats(); err == nil {
 			disc.SetStatsService(stats)
 		}
+		disc.SetSlotTable(slotTable)
 	}
 
 	if proxy, err := registry.GetProxy(); err == nil {
 		if stats, err := registry.GetStats(); err == nil {
 			proxy.SetStatsService(stats)
 		}
+		proxy.SetSlotTable(slotTable)
 		if disc, err := registry.GetDiscovery(); err == nil {
 			proxy.SetDiscoveryService(disc)
 			// SetPurgeDeadEndpointsFn is called inside ProxyServiceWrapper.Start() after
@@ -119,6 +126,7 @@ func registerServices(manager *services.ServiceManager, cfg *config.Config, logg
 		if stats, err := registry.GetStats(); err == nil {
 			http.SetStatsService(stats)
 		}
+		http.SetSlotTable(slotTable)
 		if proxy, err := registry.GetProxy(); err == nil {
 			http.SetProxyService(proxy)
 		}

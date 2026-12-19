@@ -34,11 +34,10 @@ proxy:
   response_timeout: 900s
   read_timeout: 300s
   load_balancer: "priority" # Available: round-robin, least-connections, priority
-  # stream_buffer_size: 8192 # Unset: the engine default applies (Olla 64KiB, Sherpa 8KiB)
+  stream_buffer_size: 8192
 
 discovery:
   type: "static"
-  refresh_interval: 30s
   static:
     endpoints:
       # Add your Ollama instances here.
@@ -74,7 +73,6 @@ discovery:
 
   model_discovery:
     enabled: true
-    interval: 5m
     timeout: 30s
     concurrent_workers: 5
     retry_attempts: 3
@@ -84,6 +82,7 @@ model_registry:
   type: "memory"
   enable_unifier: true
   unification:
+    enabled: true
     stale_threshold: 24h
     cleanup_interval: 10m
 

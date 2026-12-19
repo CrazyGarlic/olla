@@ -57,6 +57,11 @@ type RequestStats struct {
 	TargetUrl    string
 	TotalBytes   int
 
+	// UpstreamStatus is the HTTP status from the selected backend. It is 0
+	// until a round-trip completes, which lets callers distinguish "no backend
+	// answered" from a specific error code in structured logs.
+	UpstreamStatus int
+
 	Latency             int64 // Total end-to-end time
 	RequestProcessingMs int64 // Time spent in Olla before upstream call
 	BackendResponseMs   int64 // Time for backend connection to response headers
@@ -65,7 +70,7 @@ type RequestStats struct {
 	HeaderProcessingMs  int64 // Time spent processing headers
 	PathResolutionMs    int64 // Time spent resolving the target path to an endpoint
 	SelectionMs         int64 // Time spent selecting endpoint
-
+	SlotWaitMs          int64 // Time spent waiting in the slot line before a box freed one
 }
 
 // DiscoveryService defines the interface for service discovery

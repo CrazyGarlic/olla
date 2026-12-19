@@ -60,7 +60,7 @@ proxy:
   # - "standard": Normal HTTP delivery without forced flushing, suitable for REST APIs
   profile: "auto" # Available: auto, streaming, standard
   load_balancer: "least-connections" # Available: round-robin, least-connections, priority
-  # stream_buffer_size: 8192 # Buffer size per request - larger = fewer syscalls, more memory. Unset: the engine default applies (Olla 64KiB, Sherpa 8KiB).
+  stream_buffer_size: 8192 # Buffer size per request - larger = fewer syscalls, more memory
   connection_timeout: 60s
   connection_keep_alive: 30s # TCP keep-alive interval for backend connections
   response_timeout: 15m
@@ -101,7 +101,6 @@ proxy:
 
 discovery:
   type: "static"
-  refresh_interval: 30s
   
   # Health check and recovery settings
   health_check:
@@ -115,7 +114,7 @@ discovery:
   static:
     endpoints:
       # See docs for details on configuring endpoints:
-      # https://thushan.github.io/olla/configuration/overview/#endpoint-configuration
+      # http://127.0.0.1:8000/olla/configuration/overview/#endpoint-configuration
       - url: "http://localhost:11434"
         name: "local-ollama"
         type: "ollama"
@@ -140,23 +139,18 @@ discovery:
         health_check_url: "/health"
         check_interval: 5s
         check_timeout: 2s
-      # Backends behind credentials use an auth: block, not userinfo in the URL.
-      # An embedded user:pass@host form is rejected at startup to keep secrets
-      # out of status/dashboard JSON. Inline values support ${VAR}; use
-      # username_file / password_file (or token_file / key_file for the other
-      # types) to read from a file. See:
-      # https://thushan.github.io/olla/configuration/endpoint-auth/
-      #
-      # - url: "http://protected-llm:8080"
-      #   name: "protected-llm"
-      #   type: "openai-compatible"
-      #   auth:
-      #     type: basic           # bearer / api_key also supported
-      #     username: "user"
-      #     password: "pass"
+      # Magnitude (https://github.com/magnitudedev/magnitude) serves OpenAI routes
+      # under /inference/v1 and Anthropic routes under /inference/anthropic. The URL
+      # is the base WITHOUT /v1, and preserve_path keeps the /inference prefix when
+      # forwarding. Health checks use /v1/models because Magnitude's /health is at
+      # the server root, not under /inference.
+      # - url: "http://127.0.0.1:10100/inference"
+      #   name: "local-magnitude"
+      #   type: "magnitude"
+      #   priority: 90
+      #   preserve_path: true
   model_discovery:
     enabled: true
-    interval: 5m
     timeout: 30s
     concurrent_workers: 5
     retry_attempts: 3
@@ -167,6 +161,7 @@ model_registry:
   enable_unifier: true
 
   unification:
+    enabled: true
     stale_threshold: 24h  # How long to keep models in memory after last seen
     cleanup_interval: 10m  # How often to check for stale models
   
@@ -208,28 +203,6 @@ logging:
 
 engineering:
   show_nerdstats: false
-
-# Admin dashboard (read-only, no auth). Gated by network-layer allowlists: a
-# request must come from an allowed CIDR AND present an allowed Host header.
-# Proxy headers (X-Forwarded-For, X-Real-IP) are never consulted for this
-# decision, so a reverse proxy on the same host defeats the loopback check.
-# Loopback-only default matches the bare-metal first-run; Docker operators
-# typically need to widen access_policy.allowed_cidrs to the bridge gateway's
-# subnet. IP-literal Hosts (127.0.0.1, [::1]) are auto-accepted, so only the
-# non-IP "localhost" needs to appear in allowed_hosts.
-dashboard:
-  enabled: true
-  access_policy:
-    allowed_cidrs:
-      - "127.0.0.0/8"
-      - "::1/128"
-    allowed_hosts:
-      - "localhost"
-  # gate_internal_api is reserved for a future release and is inert today:
-  # setting it true has no effect (Olla logs a warning at startup if set).
-  # Once wired, it will extend the same access_policy to the rest of
-  # /internal/* and /version.
-  gate_internal_api: false
 
 # Model aliases allow mapping a single virtual model name to multiple actual model names
 # across different backends. When a request arrives with an alias, olla finds endpoints

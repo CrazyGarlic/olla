@@ -6,7 +6,6 @@ const (
 	// Standard Content Types
 	ContentTypeJSON           = "application/json"
 	ContentTypeText           = "text/plain"
-	ContentTypePrometheus     = "text/plain; version=0.0.4; charset=utf-8"
 	ContentTypeHTML           = "text/html"
 	ContentTypeXML            = "application/xml"
 	ContentTypeJavaScript     = "application/javascript"
@@ -96,7 +95,7 @@ const (
 	HeaderCFConnectingIP = "CF-Connecting-IP"
 
 	// Profile Detection Headers
-	HeaderXProfileOllamaVersion = "X-Ollama-Version"
+	HeaderXProfileOllamaVersion = "X-ProfileOllama-Version"
 
 	// Olla-Specific Headers
 	HeaderXOllaRequestID       = "X-Olla-Request-ID"

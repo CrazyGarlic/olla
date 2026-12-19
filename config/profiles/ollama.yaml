@@ -55,7 +55,7 @@ detection:
   user_agent_patterns:
     - "ollama/"
   headers:
-    - "X-Ollama-Version"
+    - "X-ProfileOllama-Version"
   path_indicators:
     - "/"
     - "/api/tags"

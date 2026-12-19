@@ -16,6 +16,7 @@ const (
 	ProfileOpenAICompatible = "openai-compatible"
 	ProfileDockerMR         = "docker-model-runner"
 	ProfileOMLX             = "omlx"
+	ProfileMagnitude        = "magnitude"
 	ProfileAuto             = "auto"
 )
 
@@ -62,6 +63,6 @@ type ModelResponseFormat struct {
 // DetectionHints provides patterns for auto-detection of platform types
 type DetectionHints struct {
 	UserAgentPatterns []string // e.g., ["ollama/"]
-	ResponseHeaders   []string // e.g., ["X-Ollama-Version"]
+	ResponseHeaders   []string // e.g., ["X-ProfileOllama-Version"]
 	PathIndicators    []string // e.g., ["/api/tags"]
 }

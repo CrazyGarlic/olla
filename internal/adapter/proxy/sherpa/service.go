@@ -37,6 +37,7 @@ import (
 
 	"github.com/thushan/olla/internal/adapter/proxy/config"
 	"github.com/thushan/olla/internal/adapter/proxy/core"
+	"github.com/thushan/olla/internal/adapter/proxy/slots"
 	"github.com/thushan/olla/internal/core/domain"
 	"github.com/thushan/olla/internal/core/ports"
 	"github.com/thushan/olla/internal/logger"
@@ -146,15 +147,15 @@ func (s *Service) ProxyRequestToEndpoints(ctx context.Context, w http.ResponseWr
 	return s.ProxyRequestToEndpointsWithRetry(ctx, w, r, endpoints, stats, rlog)
 }
 
+// SetSlotTable forwards the slot-aware dispatch table to the retry handler so
+// selection waits for a free slot on a box that has the model loaded.
+func (s *Service) SetSlotTable(t *slots.Table) {
+	s.retryHandler.SetSlotTable(t)
+}
+
 // GetStats returns current proxy statistics
 func (s *Service) GetStats(ctx context.Context) (ports.ProxyStats, error) {
 	return s.GetProxyStats(), nil
-}
-
-// Configuration exposes stored values so callers can distinguish an unset field
-// from a field explicitly set to its resolved default.
-func (s *Service) Configuration() *Configuration {
-	return s.configuration
 }
 
 // UpdateConfig updates the proxy configuration
@@ -164,21 +165,9 @@ func (s *Service) UpdateConfig(config ports.ProxyConfiguration) {
 	newConfig.ConnectionTimeout = config.GetConnectionTimeout()
 	newConfig.ConnectionKeepAlive = config.GetConnectionKeepAlive()
 	newConfig.ResponseTimeout = config.GetResponseTimeout()
-	// Getter-based defaults for a foreign config type, same as every other
-	// field above. Overridden below with the raw value when config is
-	// concretely a *sherpa.Configuration, preserving the distinction between
-	// "operator left this unset" and "operator set it to the default" in the
-	// stored config rather than baking the getter's resolved value into the
-	// raw field. Mirrors factory.go's raw copy for construction (F1) and
-	// olla.Service's UpdateConfig (F12).
 	newConfig.ReadTimeout = config.GetReadTimeout()
 	newConfig.StreamBufferSize = config.GetStreamBufferSize()
 	newConfig.Profile = config.GetProxyProfile()
-
-	if sherpaConfig, ok := config.(*Configuration); ok && sherpaConfig != nil {
-		newConfig.ReadTimeout = sherpaConfig.ReadTimeout
-		newConfig.StreamBufferSize = sherpaConfig.StreamBufferSize
-	}
 
 	s.configuration = newConfig
 }

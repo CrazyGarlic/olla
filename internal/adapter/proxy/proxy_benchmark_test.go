@@ -566,11 +566,11 @@ func BenchmarkCircuitBreaker(b *testing.B) {
 		for i := range b.N {
 			// Alternate between checking state and recording success/failure
 			if i%3 == 0 {
-				cb.IsOpen(endpoint, 2*time.Second)
+				cb.IsOpen(endpoint)
 			} else if i%3 == 1 {
-				cb.RecordSuccess(endpoint, 0)
+				cb.RecordSuccess(endpoint)
 			} else {
-				cb.RecordFailure(endpoint, 0)
+				cb.RecordFailure(endpoint)
 			}
 		}
 	})
@@ -585,11 +585,11 @@ func BenchmarkCircuitBreaker(b *testing.B) {
 		for range b.N {
 			// Simulate failure scenarios
 			for range 5 {
-				cb.RecordFailure(endpoint, 0)
+				cb.RecordFailure(endpoint)
 			}
-			cb.IsOpen(endpoint, 2*time.Second)
+			cb.IsOpen(endpoint)
 			// Reset by recording success
-			cb.RecordSuccess(endpoint, 0)
+			cb.RecordSuccess(endpoint)
 		}
 	})
 
@@ -609,15 +609,14 @@ func BenchmarkCircuitBreaker(b *testing.B) {
 			for pb.Next() {
 				endpoint := endpoints[i%len(endpoints)]
 				if i%4 == 0 {
-					cb.IsOpen(endpoint, 2*time.Second)
+					cb.IsOpen(endpoint)
 				} else if i%4 == 1 {
-					cb.RecordSuccess(endpoint, 0)
+					cb.RecordSuccess(endpoint)
 				} else if i%4 == 2 {
-					cb.RecordFailure(endpoint, 0)
+					cb.RecordFailure(endpoint)
 				} else {
 					// Check if should try (inverse of IsOpen)
-					open, _ := cb.IsOpen(endpoint, 2*time.Second)
-					_ = !open
+					_ = !cb.IsOpen(endpoint)
 				}
 				i++
 			}

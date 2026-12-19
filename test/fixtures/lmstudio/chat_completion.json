@@ -1,0 +1,24 @@
+{
+  "id": "chatcmpl-h2k9qv3n8x1wd0abfzlm7t",
+  "object": "chat.completion",
+  "created": 1753500000,
+  "model": "qwen2.5-7b-instruct",
+  "choices": [
+    {
+      "index": 0,
+      "logprobs": null,
+      "finish_reason": "stop",
+      "message": {
+        "role": "assistant",
+        "content": "The capital of France is Paris."
+      }
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 21,
+    "completion_tokens": 8,
+    "total_tokens": 29
+  },
+  "stats": {},
+  "system_fingerprint": "qwen2.5-7b-instruct"
+}

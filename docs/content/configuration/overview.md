@@ -281,15 +281,12 @@ Configure automatic model discovery:
 discovery:
   model_discovery:
     enabled: true
-    interval: 5m         # How often to refresh models
     timeout: 30s         # Discovery request timeout
     concurrent_workers: 5 # Parallel discovery workers
 ```
 
 !!! note "Discovery Behaviour"
-    Periodic model discovery only runs on healthy endpoints. A failed discovery does not cancel discovery for other endpoints.
-
-    After five consecutive failures, discovery for that endpoint pauses for at least five minutes, or the configured discovery interval if longer. HTTP 4xx responses, including authentication failures, pause discovery immediately. Olla retries on the first periodic scan after the pause when the endpoint is healthy; a failed retry starts another pause. Discovery resumes automatically after the backend recovers, without restarting Olla. This pause affects model discovery, not endpoint health checks.
+    Model discovery only runs on healthy endpoints. Failed discoveries disable the endpoint temporarily.
 
 ## Model Registry Configuration
 
@@ -372,13 +369,6 @@ logging:
 | **info** | Normal operational messages |
 | **warn** | Warning conditions |
 | **error** | Error conditions only |
-
-An invalid value for `level`, `format` or `output` warns and falls back to the default rather than failing startup.
-
-!!! warning "TTY always wins for format"
-    On an interactive terminal, Olla always prints pretty/text logs, no matter what `logging.format` says in the config file - so `format: "json"` in `config.yaml` (typically set for Docker/production) won't change what you see running `olla` directly in a terminal. Off a TTY (piped, Docker, a service), the configured format is used as written. Set the `OLLA_LOGGING_FORMAT` environment variable to force a format everywhere, TTY or not.
-
-`output: "file"` adds a rotating file handler alongside stdout logging - it doesn't replace stdout. There's no environment variable for `output`; it's YAML-only.
 
 ## Engineering Configuration
 

@@ -422,7 +422,6 @@ services:
 discovery:
   model_discovery:
     enabled: true
-    interval: 5m
 ```
 
 ### Issue: Circuit Breaker Too Aggressive

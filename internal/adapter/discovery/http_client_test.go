@@ -416,7 +416,7 @@ func TestDiscoverModelsAutoDetection(t *testing.T) {
 			expectedError: true,
 		},
 		{
-			name: "Parse error followed by no matching profile",
+			name: "Non-recoverable parse error stops detection",
 			serverResponses: map[string]serverResponse{
 				"/api/tags": {
 					status: 200,

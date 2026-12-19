@@ -139,7 +139,6 @@ discovery:
   type: "static"
   model_discovery:
     enabled: true
-    interval: 5m
     timeout: 30s
     concurrent_workers: 10
   
@@ -237,7 +236,6 @@ discovery:
   type: "static"
   model_discovery:
     enabled: true
-    interval: 1m  # Frequent updates for testing
     timeout: 10s
     concurrent_workers: 2
   
@@ -686,7 +684,6 @@ discovery:
   type: "static"
   model_discovery:
     enabled: true
-    interval: 2m
     timeout: 20s
     concurrent_workers: 5
   
@@ -758,7 +755,6 @@ discovery:
   type: "static"
   model_discovery:
     enabled: true  # Auto-discover models
-    interval: 5m
     timeout: 30s
     
   static:

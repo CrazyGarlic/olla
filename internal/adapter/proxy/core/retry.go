@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/thushan/olla/internal/adapter/proxy/slots"
 	"github.com/thushan/olla/internal/core/constants"
 	"github.com/thushan/olla/internal/core/domain"
 	"github.com/thushan/olla/internal/core/ports"
@@ -22,6 +23,10 @@ import (
 type RetryHandler struct {
 	logger           logger.StyledLogger
 	discoveryService ports.DiscoveryService
+	// slots, when set, makes selection wait for a free slot on a box that has the
+	// model loaded instead of sending to a busy or unloaded box. Nil keeps the
+	// original round-robin behaviour, so every existing call site is unchanged.
+	slots *slots.Table
 }
 
 // NewRetryHandler creates a new retry handler
@@ -32,88 +37,39 @@ func NewRetryHandler(discoveryService ports.DiscoveryService, logger logger.Styl
 	}
 }
 
+// SetSlotTable wires slot-aware dispatch. Call it before the proxy starts
+// serving so the field is set before the first ExecuteWithRetry reads it.
+func (h *RetryHandler) SetSlotTable(t *slots.Table) {
+	h.slots = t
+}
+
 // ProxyFunc defines the signature for endpoint proxy implementations
 type ProxyFunc func(ctx context.Context, w http.ResponseWriter, r *http.Request, endpoint *domain.Endpoint, stats *ports.RequestStats) error
 
-// ResponseStartedWriter wraps http.ResponseWriter and records whether any response
-// bytes or status codes have been sent to the client. Retry logic uses this to gate
-// retry decisions: once the client has received data, retrying a non-idempotent
-// request would send duplicate content or charge twice on metered APIs. It is also
-// the correct "has this response been committed" signal for callers upstream of
-// retry (e.g. handler_proxy.go's handleProxyError) - Header().Set does not commit
-// anything, only WriteHeader/Write do, so a Content-Type-presence check is not a
-// reliable substitute.
-//
-// A flush is also a commit: streaming code can in principle reach a bare Flush()
-// (via http.NewResponseController) without a prior Write on this wrapper - bytes
-// already buffered by the underlying writer would then reach the client while
-// started stays false. Flush/FlushError guard against that by marking started
-// before delegating, so the signal holds regardless of call order.
-type ResponseStartedWriter struct {
+// responseStartedWriter wraps http.ResponseWriter and records whether any response
+// bytes or status codes have been sent to the client. We use this to gate retry
+// decisions: once the client has received data, retrying a non-idempotent request
+// would send duplicate content or charge twice on metered APIs.
+type responseStartedWriter struct {
 	http.ResponseWriter
 	started bool
 }
 
-// NewResponseStartedWriter wraps w so callers can observe whether a response has
-// been committed via Started().
-func NewResponseStartedWriter(w http.ResponseWriter) *ResponseStartedWriter {
-	return &ResponseStartedWriter{ResponseWriter: w}
-}
-
-func (rw *ResponseStartedWriter) WriteHeader(code int) {
+func (rw *responseStartedWriter) WriteHeader(code int) {
 	rw.started = true
 	rw.ResponseWriter.WriteHeader(code)
 }
 
-func (rw *ResponseStartedWriter) Write(b []byte) (int, error) {
+func (rw *responseStartedWriter) Write(b []byte) (int, error) {
 	rw.started = true
 	return rw.ResponseWriter.Write(b)
-}
-
-// Started reports whether a status code or body bytes have been committed to the
-// client yet.
-func (rw *ResponseStartedWriter) Started() bool {
-	return rw.started
 }
 
 // Unwrap exposes the underlying ResponseWriter so http.NewResponseController can
 // discover optional interfaces (Flush, Hijack, SetDeadline, etc.) via the chain.
 // Without this, the wrapper hides the underlying flusher and SSE streams stall.
-func (rw *ResponseStartedWriter) Unwrap() http.ResponseWriter {
+func (rw *responseStartedWriter) Unwrap() http.ResponseWriter {
 	return rw.ResponseWriter
-}
-
-// FlushError marks the response as started and flushes the underlying writer,
-// mirroring http.ResponseController's FlushError semantics. It returns
-// http.ErrNotSupported if nothing in the underlying chain supports flushing,
-// rather than panicking or swallowing the failure.
-//
-// started is set before the flush is attempted: a flush pushes any buffered
-// bytes to the client immediately, so the commit has already happened by the
-// time this call is made, even if the underlying flush itself then fails.
-func (rw *ResponseStartedWriter) FlushError() error {
-	wasStarted := rw.started
-	rw.started = true
-
-	rc := http.NewResponseController(rw.ResponseWriter)
-	if err := rc.Flush(); err != nil {
-		// ErrNotSupported means nothing in the chain could flush at all, so
-		// nothing was committed - restore the prior state. Any other error
-		// (dead connection, etc.) may have partially written bytes before
-		// failing, so started stays true.
-		if errors.Is(err, http.ErrNotSupported) {
-			rw.started = wasStarted
-		}
-		return err
-	}
-	return nil
-}
-
-// Flush satisfies the plain http.Flusher interface for callers that still
-// type-assert for it directly. Like http.Flusher.Flush, it is best-effort and
-// discards any error - use FlushError to observe failures.
-func (rw *ResponseStartedWriter) Flush() {
-	_ = rw.FlushError()
 }
 
 // isIdempotent reports whether the HTTP method is safe to retry after a partial
@@ -127,6 +83,27 @@ func isIdempotent(method string) bool {
 	default:
 		return false
 	}
+}
+
+// slotKeys builds the per-box slot keys for one attempt. When the request
+// resolved an alias, ctx carries endpoint URL -> actual model name and that
+// per-box name is used; otherwise stats.Model (the name the client sends, which is the
+// box's /v1/models id and LM Studio's key) is used for every candidate. The
+// unified registry is deliberately not consulted here.
+func slotKeys(ctx context.Context, model string, cands []*domain.Endpoint) map[string]slots.Key {
+	keys := make(map[string]slots.Key, len(cands))
+	aliasMap, _ := ctx.Value(constants.ContextModelAliasMapKey).(map[string]string)
+
+	for _, c := range cands {
+		name := model
+		if aliasMap != nil {
+			if actual, ok := aliasMap[c.URLString]; ok && actual != "" {
+				name = actual
+			}
+		}
+		keys[c.URLString] = slots.Key{EndpointURL: c.URLString, Model: name}
+	}
+	return keys
 }
 
 // ExecuteWithRetry attempts request delivery with automatic failover on connection errors.
@@ -157,16 +134,11 @@ func (h *RetryHandler) ExecuteWithRetry(
 	}
 
 	// Wrap the writer so we can detect when bytes have been committed to the client.
-	tracker := NewResponseStartedWriter(w)
+	tracker := &responseStartedWriter{ResponseWriter: w}
 
 	var lastErr error
 	maxRetries := len(endpoints)
 	attemptCount := 0
-	// Tracked separately from lastErr because lastErr only ever reflects the
-	// final attempt: if earlier endpoints failed with real connection errors
-	// and the final one was CB-open, lastErr alone would mislabel the whole
-	// exhaustion as "circuit breaker open" and hide the network failures.
-	var cbOpenCount, connErrCount int
 
 	for attemptCount < maxRetries && len(availableEndpoints) > 0 {
 		if err := h.checkContextCancellation(ctx); err != nil {
@@ -175,48 +147,36 @@ func (h *RetryHandler) ExecuteWithRetry(
 
 		h.resetRequestBodyForRetry(r, bodyBytes, attemptCount)
 
-		endpoint, err := selector.Select(ctx, availableEndpoints)
-		if err != nil {
-			return fmt.Errorf("endpoint selection failed: %w", err)
+		var endpoint *domain.Endpoint
+		release := func() {}
+		if h.slots == nil || stats.Model == "" {
+			endpoint, err = selector.Select(ctx, availableEndpoints)
+			if err != nil {
+				return fmt.Errorf("endpoint selection failed: %w", err)
+			}
+		} else {
+			waitStart := time.Now()
+			grant, acquireErr := h.slots.Acquire(ctx, availableEndpoints,
+				slotKeys(ctx, stats.Model, availableEndpoints),
+				func(free []*domain.Endpoint) (*domain.Endpoint, error) { return selector.Select(ctx, free) })
+			stats.SlotWaitMs += time.Since(waitStart).Milliseconds()
+			if acquireErr != nil {
+				return fmt.Errorf("waiting for a slot: %w", acquireErr)
+			}
+			endpoint, release = grant.Endpoint, grant.Release
 		}
 
 		attemptCount++
-		lastErr = h.executeProxyAttempt(ctx, tracker, r, endpoint, selector, stats, proxyFunc)
+		lastErr = h.executeProxyAttempt(ctx, tracker, r, endpoint, selector, stats, proxyFunc, release)
 
 		if lastErr == nil {
 			return nil
-		}
-
-		// A CB-open rejection is failover-eligible, but unlike a connection
-		// error it must NOT demote the endpoint's persisted health: the breaker
-		// already reflects accumulated failure state, and the proxy engine
-		// owns demotion for genuine connectivity failures. Remove the endpoint
-		// from this request's candidate list only, then continue. Evaluated
-		// before IsConnectionError so the sentinel never reaches the
-		// connection-error/handleConnectionFailure path below.
-		if errors.Is(lastErr, ErrCircuitBreakerOpen) {
-			cbOpenCount++
-			// For non-idempotent methods, once the response has started we
-			// cannot safely retry even on CB-open: the same partial-response
-			// hazard applies. The guard runs identically on every failover path.
-			if tracker.started && !isIdempotent(r.Method) {
-				h.logger.Debug("skipping retry: response already started for non-idempotent method",
-					"method", r.Method,
-					"endpoint", endpoint.Name)
-				return lastErr
-			}
-			h.logger.Debug("circuit breaker open, failing over to next endpoint",
-				"endpoint", endpoint.Name,
-				"remaining_endpoints", len(availableEndpoints)-1)
-			availableEndpoints = h.removeFailedEndpoint(availableEndpoints, endpoint)
-			continue
 		}
 
 		if !IsConnectionError(lastErr) {
 			// Non-connection error warrants immediate failure
 			return lastErr
 		}
-		connErrCount++
 
 		// For non-idempotent methods, once the response has started we cannot
 		// safely retry. The client would receive a partial response from this
@@ -233,7 +193,7 @@ func (h *RetryHandler) ExecuteWithRetry(
 		availableEndpoints = h.handleConnectionFailure(ctx, endpoint, lastErr, attemptCount, availableEndpoints, maxRetries)
 	}
 
-	return h.buildFinalError(availableEndpoints, maxRetries, lastErr, cbOpenCount, connErrCount)
+	return h.buildFinalError(availableEndpoints, maxRetries, lastErr)
 }
 
 // preserveRequestBody reads and preserves request body for potential retries
@@ -276,31 +236,16 @@ func (h *RetryHandler) resetRequestBodyForRetry(r *http.Request, bodyBytes []byt
 
 // executeProxyAttempt executes a single proxy attempt with connection counting
 func (h *RetryHandler) executeProxyAttempt(ctx context.Context, w http.ResponseWriter, r *http.Request,
-	endpoint *domain.Endpoint, selector domain.EndpointSelector, stats *ports.RequestStats, proxyFunc ProxyFunc) error {
+	endpoint *domain.Endpoint, selector domain.EndpointSelector, stats *ports.RequestStats, proxyFunc ProxyFunc, release func()) error {
 
 	selector.IncrementConnections(endpoint)
+	defer release()
 	defer selector.DecrementConnections(endpoint)
 
 	return proxyFunc(ctx, w, r, endpoint, stats)
 }
 
-// handleConnectionFailure processes connection failures and manages endpoint removal.
-//
-// This is one of two layers of failure protection, and it fires first: a
-// single connection-refused error demotes the endpoint to offline right here
-// (see markEndpointUnhealthy), on the very first attempt, well before the
-// proxy engine's own per-endpoint circuit breaker (olla/service.go's
-// circuitBreaker, threshold 5) could accumulate enough failures to open.
-// That's intentional layering, not redundancy: connection-refused means the
-// backend process is down/unreachable, which request-path health demotion
-// (backed by the health checker's periodic re-probing) is the right tool
-// for - retrying it further or waiting for a 5-failure threshold would just
-// burn latency on a backend that health checks will keep confirming is
-// down. In practice this means the circuit breaker rarely gets to open on
-// connection-refused; it mostly governs the failure classes that don't
-// trip this 1-strike path - hangs and response-header timeouts, where the
-// backend is reachable but not answering. See olla/service.go's
-// circuitBreaker.IsOpen for the other side of this split.
+// handleConnectionFailure processes connection failures and manages endpoint removal
 func (h *RetryHandler) handleConnectionFailure(ctx context.Context, endpoint *domain.Endpoint,
 	err error, attemptCount int, availableEndpoints []*domain.Endpoint, maxRetries int) []*domain.Endpoint {
 
@@ -336,25 +281,10 @@ func (h *RetryHandler) removeFailedEndpoint(endpoints []*domain.Endpoint, failed
 	return endpoints
 }
 
-// buildFinalError constructs the appropriate error message for retry failure.
-// cbOpenCount and connErrCount are tallied across every attempt, not just the
-// last one - lastErr alone can't distinguish "every endpoint was CB-open"
-// from "some failed on the network and the last one happened to be CB-open",
-// and conflating the two hides genuine connectivity failures from operators.
-func (h *RetryHandler) buildFinalError(availableEndpoints []*domain.Endpoint, maxRetries int, lastErr error, cbOpenCount, connErrCount int) error {
+// buildFinalError constructs the appropriate error message for retry failure
+func (h *RetryHandler) buildFinalError(availableEndpoints []*domain.Endpoint, maxRetries int, lastErr error) error {
 	if len(availableEndpoints) == 0 {
-		switch {
-		case cbOpenCount > 0 && connErrCount > 0:
-			return fmt.Errorf("all endpoints unavailable (%d connection failure(s), %d circuit breaker open): %w",
-				connErrCount, cbOpenCount, lastErr)
-		case cbOpenCount > 0:
-			// CB-open exhaustion is reachable here now (FR-2 removes endpoints
-			// without demoting them); don't mislabel it a connection failure, which
-			// would imply a network outage that never happened.
-			return fmt.Errorf("all endpoints unavailable (circuit breaker open): %w", lastErr)
-		default:
-			return fmt.Errorf("all endpoints failed with connection errors: %w", lastErr)
-		}
+		return fmt.Errorf("all endpoints failed with connection errors: %w", lastErr)
 	}
 	return fmt.Errorf("max attempts (%d) reached: %w", maxRetries, lastErr)
 }

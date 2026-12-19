@@ -9,6 +9,7 @@ import (
 
 	"github.com/thushan/olla/internal/adapter/discovery"
 	"github.com/thushan/olla/internal/adapter/health"
+	"github.com/thushan/olla/internal/adapter/proxy/slots"
 	"github.com/thushan/olla/internal/adapter/registry"
 	"github.com/thushan/olla/internal/adapter/registry/profile"
 	"github.com/thushan/olla/internal/config"
@@ -29,6 +30,7 @@ type DiscoveryService struct {
 	statsService   *StatsService
 	logger         logger.StyledLogger
 	modelDiscovery *discovery.ModelDiscoveryService
+	slots          *slots.Table // slot-aware dispatch table; forwarded to modelDiscovery in Start()
 	registry       domain.ModelRegistry
 	endpointRepo   domain.EndpointRepository
 	// purgeDeadFn, when set, is called with the current routable endpoint list
@@ -52,6 +54,13 @@ func NewDiscoveryService(
 		statsCollector: statsCollector,
 		logger:         logger,
 	}
+}
+
+// SetSlotTable wires the slot-aware dispatch table. Call it before Start so the
+// field is set before the first DiscoverAll reads it; Start() forwards it to the
+// model discovery service.
+func (s *DiscoveryService) SetSlotTable(t *slots.Table) {
+	s.slots = t
 }
 
 // Name returns the service name
@@ -152,13 +161,13 @@ func (s *DiscoveryService) Start(ctx context.Context) error {
 		}
 		client := discovery.NewHTTPModelDiscoveryClient(profileFactory, s.logger, httpClient)
 		discoveryConfig := discovery.DiscoveryConfig{
-			Interval:          s.config.ModelDiscovery.Interval,
 			Timeout:           s.config.ModelDiscovery.Timeout,
 			ConcurrentWorkers: s.config.ModelDiscovery.ConcurrentWorkers,
 			RetryAttempts:     s.config.ModelDiscovery.RetryAttempts,
 			RetryBackoff:      s.config.ModelDiscovery.RetryBackoff,
 		}
 		s.modelDiscovery = discovery.NewModelDiscoveryService(client, s.endpointRepo, s.registry, discoveryConfig, s.logger)
+		s.modelDiscovery.SetSlotTable(s.slots)
 
 		// Set up recovery callback to trigger model discovery when endpoints recover
 		s.healthChecker.SetRecoveryCallback(health.RecoveryCallbackFunc(func(ctx context.Context, endpoint *domain.Endpoint) error {
@@ -277,6 +286,18 @@ func (s *DiscoveryService) RefreshEndpoints(ctx context.Context) error {
 	// In a dynamic discovery implementation, this would refresh from the discovery source
 	return nil
 }
+
+// RefreshNow rescans every configured box now and returns a result per box once
+// the combined model list is updated.
+func (s *DiscoveryService) RefreshNow(ctx context.Context) ([]discovery.EndpointRefresh, error) {
+	if s.modelDiscovery == nil {
+		return nil, ErrModelDiscoveryDisabled
+	}
+	return s.modelDiscovery.RefreshNow(ctx)
+}
+
+// ErrModelDiscoveryDisabled is returned by RefreshNow when model discovery is off.
+var ErrModelDiscoveryDisabled = errors.New("model discovery is disabled")
 
 // SetStatsService sets the stats service dependency
 func (s *DiscoveryService) SetStatsService(statsService *StatsService) {

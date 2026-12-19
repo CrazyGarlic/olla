@@ -1,11 +1,8 @@
-# Local verification of a release snapshot. Run on a host that has Go,
-# Bun and make installed (the before.hooks run `make build-web`),
-# then from the repo root:
-#   $ goreleaser release --snapshot --clean
-# The bare goreleaser/goreleaser container image lacks Go, Bun and make,
-# so it cannot satisfy the hooks. Tagged releases are cut by the
-# GitHub Actions workflow at .github/workflows/release.yml, which pins
-# setup-bun before invoking goreleaser.
+# To test / verify
+# macOS / Linux:
+# $ docker run -ti -v "$PWD:$PWD" -w "$PWD" goreleaser/goreleaser:latest release --snapshot --clean
+# windows (Git bash):
+# $ MSYS_NO_PATHCONV=1 docker run -ti -v "$PWD:$PWD" -w "$PWD" goreleaser/goreleaser:latest release --snapshot --clean
 
 version: 2
 
@@ -14,21 +11,14 @@ project_name: olla
 before:
   hooks:
     - go mod download
-    # Build the dashboard SPA into the gitignored embed source before the Go
-    # build compiles it in. Release binaries must always ship the current SPA.
-    - make build-web
     # Create empty directories for the package
-    - mkdir -p logs tmp data build
+    - mkdir -p logs tmp data
     - touch data/.gitkeep
     - touch logs/.gitkeep
     - touch tmp/.gitkeep
     - bash ./scripts/generate-container-config.sh
-    # Stage the docker-flavoured config under build/ (gitignored, ephemeral) -
-    # it used to overwrite the tracked root config.yaml here, which is now the
-    # canonical default and must not be clobbered by a release build. The
-    # Dockerfile lands it at /app/config/config.yaml, the first path the config
-    # loader searches.
-    - cp config/docker.yaml build/docker-config.yaml
+    # Copy docker.yaml as config.yaml for Docker containers
+    - cp config/docker.yaml config.yaml
 
 release:
   name_template: "Olla {{ .Tag }}"
@@ -104,17 +94,12 @@ dockers:
       - "--label=org.opencontainers.image.source={{.GitURL}}"
       - "--label=org.opencontainers.image.description=High-performance LLM front-end load balancer and proxy"
       - "--label=org.opencontainers.image.licenses=Apache-2.0"
-    # The image_templates above are unconditional, so without this an RC tag
-    # would republish :latest, :v0 and :v0.0 to every user. "auto" skips the
-    # push for prereleases and snapshots only; a real tag publishes as normal.
-    skip_push: auto
     extra_files:
-      # Exactly what the Dockerfile COPYs, alongside the binary goreleaser adds.
-      # Docker-flavoured config is staged under build/ by the before-hook above
-      # rather than overwriting the tracked root config.yaml.
-      - build/docker-config.yaml
+      # For Docker, use the copied config.yaml (which is docker.yaml)
+      - config.yaml
       - config/models.yaml
       - config/profiles/
+      - logs/.gitkeep
   - image_templates:
       - "ghcr.io/thushan/olla:latest-arm64"
       - "ghcr.io/thushan/olla:{{ .Tag }}-arm64"
@@ -134,36 +119,27 @@ dockers:
       - "--label=org.opencontainers.image.source={{.GitURL}}"
       - "--label=org.opencontainers.image.description=High-performance LLM front-end load balancer and proxy"
       - "--label=org.opencontainers.image.licenses=Apache-2.0"
-    # The image_templates above are unconditional, so without this an RC tag
-    # would republish :latest, :v0 and :v0.0 to every user. "auto" skips the
-    # push for prereleases and snapshots only; a real tag publishes as normal.
-    skip_push: auto
     extra_files:
-      # Exactly what the Dockerfile COPYs, alongside the binary goreleaser adds.
-      # Docker-flavoured config is staged under build/ by the before-hook above
-      # rather than overwriting the tracked root config.yaml.
-      - build/docker-config.yaml
+      # For Docker, use the copied config.yaml (which is docker.yaml)
+      - config.yaml
       - config/models.yaml
       - config/profiles/
+      - logs/.gitkeep
 
 docker_manifests:
-  - skip_push: auto
-    name_template: ghcr.io/thushan/olla:latest
+  - name_template: ghcr.io/thushan/olla:latest
     image_templates:
         - "ghcr.io/thushan/olla:latest-amd64"
         - "ghcr.io/thushan/olla:latest-arm64"
-  - skip_push: auto
-    name_template: ghcr.io/thushan/olla:{{ .Tag }}
+  - name_template: ghcr.io/thushan/olla:{{ .Tag }}
     image_templates:
         - "ghcr.io/thushan/olla:{{ .Tag }}-amd64"
         - "ghcr.io/thushan/olla:{{ .Tag }}-arm64"
-  - skip_push: auto
-    name_template: ghcr.io/thushan/olla:v{{ .Major }}
+  - name_template: ghcr.io/thushan/olla:v{{ .Major }}
     image_templates:
         - "ghcr.io/thushan/olla:v{{ .Major }}-amd64"
         - "ghcr.io/thushan/olla:v{{ .Major }}-arm64"
-  - skip_push: auto
-    name_template: ghcr.io/thushan/olla:v{{ .Major }}.{{ .Minor }}
+  - name_template: ghcr.io/thushan/olla:v{{ .Major }}.{{ .Minor }}
     image_templates:
         - "ghcr.io/thushan/olla:v{{ .Major }}.{{ .Minor }}-amd64"
         - "ghcr.io/thushan/olla:v{{ .Major }}.{{ .Minor }}-arm64"

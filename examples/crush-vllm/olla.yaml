@@ -47,7 +47,6 @@ translators:
 
 discovery:
   type: "static"
-  refresh_interval: 30s
   static:
     endpoints:
       # vLLM instance - High-performance GPU-optimised inference
@@ -72,7 +71,6 @@ discovery:
 
   model_discovery:
     enabled: true
-    interval: 10m  # vLLM models don't change often
     timeout: 30s
     concurrent_workers: 5
     retry_attempts: 3
@@ -82,6 +80,7 @@ model_registry:
   type: "memory"
   enable_unifier: true
   unification:
+    enabled: true
     stale_threshold: 24h  # How long to keep models in memory after last seen
     cleanup_interval: 10m  # How often to check for stale models
 

@@ -13,19 +13,21 @@ const (
 	ProviderTypeVLLMMLX      = "vllm-mlx"
 	ProviderTypeDockerMR     = "docker-model-runner"
 	ProviderTypeOMLX         = "omlx"
+	ProviderTypeMagnitude    = "magnitude"
 
 	// Provider display names
-	ProviderDisplayOllama   = "Ollama"
-	ProviderDisplayLemonade = "Lemonade"
-	ProviderDisplayLlamaCpp = "llama.cpp"
-	ProviderDisplayLMStudio = "LM Studio"
-	ProviderDisplayOpenAI   = "OpenAI"
-	ProviderDisplayLMDeploy = "LMDeploy"
-	ProviderDisplaySGLang   = "SGLang"
-	ProviderDisplayVLLM     = "vLLM"
-	ProviderDisplayVLLMMLX  = "vLLM-MLX"
-	ProviderDisplayDockerMR = "Docker Model Runner"
-	ProviderDisplayOMLX     = "oMLX"
+	ProviderDisplayOllama    = "Ollama"
+	ProviderDisplayLemonade  = "Lemonade"
+	ProviderDisplayLlamaCpp  = "llama.cpp"
+	ProviderDisplayLMStudio  = "LM Studio"
+	ProviderDisplayOpenAI    = "OpenAI"
+	ProviderDisplayLMDeploy  = "LMDeploy"
+	ProviderDisplaySGLang    = "SGLang"
+	ProviderDisplayVLLM      = "vLLM"
+	ProviderDisplayVLLMMLX   = "vLLM-MLX"
+	ProviderDisplayDockerMR  = "Docker Model Runner"
+	ProviderDisplayOMLX      = "oMLX"
+	ProviderDisplayMagnitude = "Magnitude"
 
 	// Common provider prefixes
 	// llama.cpp provider prefixes

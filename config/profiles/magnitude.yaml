@@ -1,0 +1,98 @@
+# Magnitude inference platform profile (https://github.com/magnitudedev/magnitude)
+#
+# ENDPOINT URL CONVENTION: Magnitude serves its OpenAI-compatible routes under
+# /inference/v1 and its Anthropic routes under /inference/anthropic. Endpoint
+# URLs must therefore use the base WITHOUT /v1 plus preserve_path: true:
+#
+#   endpoints:
+#     - name: magnitude-1
+#       type: magnitude
+#       url: http://127.0.0.1:10100/inference   # base WITHOUT /v1
+#       preserve_path: true
+#
+# With preserve_path the proxy joins the endpoint base path (/inference) with the
+# stripped request path, so /v1/chat/completions reaches
+# http://127.0.0.1:10100/inference/v1/chat/completions and
+# /anthropic/v1/messages reaches /inference/anthropic/v1/messages.
+#
+# HEALTH CHECK: Magnitude's /health route is at the server root, NOT under
+# /inference, so it cannot be resolved against the endpoint base path. Health
+# checks therefore use /v1/models (which also serves as model discovery).
+#
+# LAZY MODEL LOADING: models load on the first inference request, so the timeout
+# is generous (5m) for slow cold starts.
+name: magnitude
+home: "https://github.com/magnitudedev/magnitude"
+version: "1.0"
+display_name: "Magnitude"
+description: "Magnitude local inference engine (OpenAI and Anthropic compatible)"
+
+# Routing configuration
+routing:
+  prefixes:
+    - magnitude
+
+# API compatibility
+api:
+  openai_compatible: true
+
+  # Anthropic Messages API support - Magnitude serves Anthropic routes natively
+  # under /inference/anthropic, enabling direct passthrough without translation.
+  anthropic_support:
+    enabled: true
+    messages_path: /anthropic/v1/messages
+    token_count: true
+
+  paths:
+    - /v1/models            # 0: health check & model discovery
+    - /v1/chat/completions  # 1: chat completions
+    - /v1/responses         # 2: responses
+  model_discovery_path: /v1/models
+  # Root /health is not under /inference, so health uses /v1/models.
+  health_check_path: /v1/models
+
+# Platform characteristics
+characteristics:
+  timeout: 5m                 # lazy cold model loads are slow
+  max_concurrent_requests: 10
+  default_priority: 90
+  streaming_support: true
+
+# Detection hints for auto-discovery
+detection:
+  path_indicators:
+    - "/inference/v1/models"
+  default_ports:
+    - 10100
+
+# Request/response handling
+request:
+  model_field_paths:
+    - "model"
+  response_format: "openai"
+  parsing_rules:
+    chat_completions_path: "/v1/chat/completions"
+    model_field_name: "model"
+    supports_streaming: true
+
+# Path indices for specific functions
+path_indices:
+  health: 0
+  models: 0
+  chat_completions: 1
+
+# Metrics extraction for OpenAI-compatible responses
+metrics:
+  extraction:
+    enabled: true
+    source: response_body
+    format: json
+    paths:
+      model: "$.model"
+      finish_reason: "$.choices[0].finish_reason"
+      input_tokens: "$.usage.prompt_tokens"
+      output_tokens: "$.usage.completion_tokens"
+      total_tokens: "$.usage.total_tokens"
+    calculations:
+      is_complete: 'len(finish_reason) > 0'
+      tokens_per_second: "total_ms > 0 ? (output_tokens * 1000.0) / total_ms : 0"

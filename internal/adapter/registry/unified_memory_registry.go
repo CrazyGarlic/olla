@@ -124,14 +124,16 @@ func (r *UnifiedMemoryModelRegistry) RegisterModels(ctx context.Context, endpoin
 		}
 	}
 
-	// Then unify them
-	go r.unifyModelsAsync(ctx, endpointURL, models)
+	// Then unify them before returning, so the combined list is current as soon
+	// as a rescan returns.
+	r.unifyModels(ctx, endpointURL, models)
 
 	return nil
 }
 
-// unifyModelsAsync performs model unification in the background
-func (r *UnifiedMemoryModelRegistry) unifyModelsAsync(ctx context.Context, endpointURL string, models []*domain.ModelInfo) {
+// unifyModels merges one box's models into the combined list and removes the
+// box from every combined model it no longer reports.
+func (r *UnifiedMemoryModelRegistry) unifyModels(ctx context.Context, endpointURL string, models []*domain.ModelInfo) {
 	r.unificationMutex.Lock()
 	defer r.unificationMutex.Unlock()
 
@@ -158,6 +160,15 @@ func (r *UnifiedMemoryModelRegistry) unifyModelsAsync(ctx context.Context, endpo
 		modelGroups[unified.ID] = append(modelGroups[unified.ID], unified)
 	}
 
+	// Drop this box from models it no longer reports; a model no box reports
+	// is removed.
+	r.globalUnified.Range(func(id string, model *domain.UnifiedModel) bool {
+		if _, still := modelGroups[id]; !still && model.GetEndpointByURL(endpointURL) != nil {
+			r.removeEndpointFromModel(id, model, endpointURL)
+		}
+		return true
+	})
+
 	// Merge models across endpoints
 	for id, group := range modelGroups {
 		// Check if we already have this model globally
@@ -173,6 +184,9 @@ func (r *UnifiedMemoryModelRegistry) unifyModelsAsync(ctx context.Context, endpo
 			continue
 		}
 
+		// Publish a copy: the unifier changes its own objects in place on later
+		// rescans while readers hold what the combined list handed out.
+		merged = cloneUnifiedModel(merged)
 		r.globalUnified.Store(id, merged)
 
 		// update cached endpoint set for this model
@@ -194,6 +208,60 @@ func (r *UnifiedMemoryModelRegistry) unifyModelsAsync(ctx context.Context, endpo
 	}
 
 	// r.logger.InfoWithEndpoint(" ", endpointUrl, "models", len(unifiedModels))
+}
+
+// removeEndpointFromModel publishes a copy of model without endpointURL, or
+// deletes the model when no box is left. Callers hold unificationMutex.
+func (r *UnifiedMemoryModelRegistry) removeEndpointFromModel(id string, model *domain.UnifiedModel, endpointURL string) {
+	updated := cloneUnifiedModel(model)
+	if !updated.RemoveEndpoint(endpointURL) {
+		return
+	}
+
+	if !updated.IsAvailable() {
+		r.globalUnified.Delete(id)
+		r.modelEndpointSets.Delete(id)
+		for _, sourceEndpoint := range model.SourceEndpoints {
+			r.modelEndpointSets.Delete(sourceEndpoint.NativeName)
+		}
+		for _, alias := range model.Aliases {
+			r.modelEndpointSets.Delete(alias.Name)
+		}
+		return
+	}
+
+	updated.DiskSize = updated.GetTotalDiskSize()
+	r.globalUnified.Store(id, updated)
+
+	var endpointURLs []string
+	for _, sourceEndpoint := range updated.SourceEndpoints {
+		endpointURLs = append(endpointURLs, sourceEndpoint.EndpointURL)
+	}
+	r.updateEndpointSet(id, endpointURLs)
+	for _, sourceEndpoint := range updated.SourceEndpoints {
+		r.updateEndpointSet(sourceEndpoint.NativeName, endpointURLs)
+	}
+	for _, alias := range updated.Aliases {
+		r.updateEndpointSet(alias.Name, endpointURLs)
+	}
+}
+
+// cloneUnifiedModel copies a model and the slices and map it owns.
+func cloneUnifiedModel(m *domain.UnifiedModel) *domain.UnifiedModel {
+	if m == nil {
+		return nil
+	}
+	c := *m
+	c.Aliases = append([]domain.AliasEntry(nil), m.Aliases...)
+	c.SourceEndpoints = append([]domain.SourceEndpoint(nil), m.SourceEndpoints...)
+	c.Capabilities = append([]string(nil), m.Capabilities...)
+	if m.Metadata != nil {
+		c.Metadata = make(map[string]interface{}, len(m.Metadata))
+		for k, v := range m.Metadata {
+			c.Metadata[k] = v
+		}
+	}
+	return &c
 }
 
 // updateEndpointSet updates the cached endpoint set for a given model
@@ -241,13 +309,16 @@ func (r *UnifiedMemoryModelRegistry) GetUnifiedModel(ctx context.Context, idOrAl
 		return model, nil
 	}
 
-	// Try alias resolution
+	// Try alias resolution, answering with the published model: the unifier's
+	// own object changes in place on rescans, and may name a removed model.
 	unified, err := r.unifier.ResolveAlias(ctx, idOrAlias)
-	if err != nil {
+	if err != nil || unified == nil {
 		return nil, fmt.Errorf("model not found: %s", idOrAlias)
 	}
-
-	return unified, nil
+	if model, exists := r.globalUnified.Load(unified.ID); exists {
+		return model, nil
+	}
+	return nil, fmt.Errorf("model not found: %s", idOrAlias)
 }
 
 // IsModelAvailable overrides to check by unified ID or alias

@@ -50,7 +50,7 @@ proxy:
   # least-connections spreads traffic across instances, which gives the
   # affinity and diversity assertions something real to observe.
   load_balancer: "least-connections"
-  # stream_buffer_size: 8192 # Unset: the engine default applies (Olla 64KiB, Sherpa 8KiB). Pinning this here silently defeated the 64KiB default.
+  stream_buffer_size: 8192
   connection_timeout: 10s
   response_timeout: 60s
   read_timeout: 60s
@@ -68,7 +68,6 @@ proxy:
 
 discovery:
   type: "static"
-  refresh_interval: 10s
   health_check:
     initial_delay: 1s
   static:
@@ -143,7 +142,6 @@ discovery:
 
   model_discovery:
     enabled: true
-    interval: 30s
     timeout: 5s
     concurrent_workers: 4
     retry_attempts: 2
@@ -153,6 +151,7 @@ model_registry:
   type: "memory"
   enable_unifier: true
   unification:
+    enabled: true
     stale_threshold: 24h
     cleanup_interval: 10m
   routing_strategy:

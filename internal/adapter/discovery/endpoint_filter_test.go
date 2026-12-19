@@ -182,7 +182,6 @@ func TestDiscoveryServiceEndpointFiltering(t *testing.T) {
 			}
 
 			config := DiscoveryConfig{
-				Interval:          30 * time.Second,
 				Timeout:           10 * time.Second,
 				ConcurrentWorkers: 1,
 			}
@@ -218,8 +217,7 @@ func TestDiscoveryServiceEndpointFiltering(t *testing.T) {
 
 func TestGetEndpointFilterConfig(t *testing.T) {
 	config := DiscoveryConfig{
-		Interval: 30 * time.Second,
-		Timeout:  10 * time.Second,
+		Timeout: 10 * time.Second,
 	}
 
 	tests := []struct {

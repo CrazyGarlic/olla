@@ -17,7 +17,6 @@ func TestModelDiscoveryServiceStartStop(t *testing.T) {
 	endpointRepo := &mockEndpointRepository{}
 	modelRegistry := domain.ModelRegistry(&mockModelRegistry{})
 	config := DiscoveryConfig{
-		Interval:          100 * time.Millisecond,
 		Timeout:           5 * time.Second,
 		ConcurrentWorkers: 2,
 		RetryAttempts:     3,
@@ -230,7 +229,7 @@ func TestEndpointDisabling(t *testing.T) {
 	}{
 		{
 			name:                   "non-recoverable error disables immediately",
-			discoveryError:         NewDiscoveryError("http://test", "ollama", "http_status", 401, 0, errors.New("unauthorised")),
+			discoveryError:         &ParseError{Data: []byte{}, Format: "json", Err: errors.New("parse error")},
 			expectedDisabled:       true,
 			expectFailureIncrement: false,
 		},

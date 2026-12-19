@@ -21,7 +21,6 @@ Complete reference for all Olla configuration options.
 > discovery:
 >   model_discovery:
 >     enabled: true
->     interval: 5m
 > 
 > logging:
 >   level: "info"
@@ -217,13 +216,13 @@ As of v0.0.16, the retry mechanism is automatic and built-in for connection fail
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `stream_buffer_size` | int | unset (engine default: Olla 64KiB, Sherpa 8KiB) | Stream buffer size (bytes) |
+| `stream_buffer_size` | int | `8192` | Stream buffer size (bytes) |
 
 Example:
 
 ```yaml
 proxy:
-  # stream_buffer_size: 8192  # Unset: the engine default applies (Olla 64KiB, Sherpa 8KiB)
+  stream_buffer_size: 8192
 ```
 
 ### Profile Filtering
@@ -287,14 +286,12 @@ Endpoint discovery and health checking.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `type` | string | `"static"` | Discovery type (only `static` supported) |
-| `refresh_interval` | duration | `30s` | Discovery refresh interval |
 
 Example:
 
 ```yaml
 discovery:
   type: "static"
-  refresh_interval: 10m
 ```
 
 ### Static Endpoints
@@ -502,7 +499,6 @@ discovery:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `model_discovery.enabled` | bool | `true` | Enable model discovery |
-| `model_discovery.interval` | duration | `5m` | Discovery interval |
 | `model_discovery.timeout` | duration | `30s` | Discovery timeout |
 | `model_discovery.concurrent_workers` | int | `5` | Parallel workers |
 | `model_discovery.retry_attempts` | int | `3` | Retry attempts |
@@ -514,12 +510,19 @@ Example:
 discovery:
   model_discovery:
     enabled: true
-    interval: 10m
     timeout: 30s
     concurrent_workers: 10
     retry_attempts: 3
     retry_backoff: 1s
 ```
+
+Each healthy endpoint's models are checked 5s after the last change seen on it.
+While nothing changes, the wait grows to 10s, 20s, 30s, 40s, 50s and 60s, and
+then stays at 60s, because this check is also the endpoint's heartbeat. Any
+change (models added or removed, a model loaded or unloaded, or a change in how
+many requests a loaded model can run at once) sends the endpoint back to 5s, as
+does a forced refresh (`POST /v1/models/refresh`). The schedule is fixed and has
+no setting.
 
 ## Model Registry Configuration
 
@@ -580,21 +583,44 @@ model_registry:
 
 ### Unification Settings
 
-Unification itself is toggled by `model_registry.enable_unifier` (see [Model Registry Configuration](#model-registry-configuration) above), not by anything under `unification:`. The `unification` block only tunes stale-model cleanup, and only takes effect when the unifier is enabled.
-
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
+| `unification.enabled` | bool | `true` | Enable unification |
 | `unification.stale_threshold` | duration | `24h` | How long to retain a model after it was last seen |
 | `unification.cleanup_interval` | duration | `10m` | How often to evict stale models |
+| `unification.cache_ttl` | duration | `10m` | Cache TTL |
 
 Example:
 
 ```yaml
 model_registry:
-  enable_unifier: true
   unification:
+    enabled: true
     stale_threshold: 12h
     cleanup_interval: 15m
+    cache_ttl: 10m
+```
+
+### Custom Unification Rules
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `unification.custom_rules[].platform` | string | Platform to apply rules |
+| `unification.custom_rules[].name_patterns` | map | Name pattern mappings |
+| `unification.custom_rules[].family_overrides` | map | Family overrides |
+
+Example:
+
+```yaml
+model_registry:
+  unification:
+    custom_rules:
+      - platform: "ollama"
+        name_patterns:
+          "llama3.*": "llama3"
+          "mistral.*": "mistral"
+        family_overrides:
+          "llama3": "meta-llama"
 ```
 
 ## Model Aliases Configuration
@@ -624,7 +650,7 @@ model_aliases:
 ```
 
 !!! note
-    Alias names take priority over standard model routing. If no endpoints are found for the alias, Olla falls back to standard routing using the alias name as a regular model name, honouring the configured routing strategy. Under `strict` (the default) an alias whose targets are all unavailable is rejected (`404`/`503`), not proxied to a compatible-but-wrong backend. See [Model Aliases](../concepts/model-aliases.md) for details.
+    Alias names take priority over standard model routing. If no endpoints are found for the alias, Olla falls back to standard routing using the alias name as a regular model name. See [Model Aliases](../concepts/model-aliases.md) for details.
 
 ## Routing Response Headers
 
@@ -754,15 +780,6 @@ Log levels:
 - `warn`: Warning conditions
 - `error`: Error conditions only
 
-An invalid `level`, `format` or `output` value is a config mistake, not a reason to fail startup: Olla logs a warning and falls back to the default for that field.
-
-!!! note "Interactive terminals always get pretty output"
-    On an interactive terminal (TTY), Olla always renders coloured/aligned text logs, regardless of `logging.format` in the config file. This is so a developer running `olla` locally doesn't see JSON just because `config.yaml` sets `format: "json"` for production. Off a TTY (piped output, Docker, a service manager), the configured format applies as written.
-
-    Setting the `OLLA_LOGGING_FORMAT` environment variable overrides this in both directions - it forces its value everywhere, TTY or not.
-
-`logging.output: "file"` adds a rotated file handler (see `OLLA_LOG_DIR`, `OLLA_LOG_SIZE_MB`, `OLLA_LOG_MAX_BACKUPS`, `OLLA_LOG_MAX_AGE_DAYS` in [Environment Variables](#environment-variables)) alongside stdout; it does not replace stdout output. There is no `OLLA_LOGGING_OUTPUT` environment variable - `output` is YAML-only.
-
 ## Engineering Configuration
 
 Debug and development features.
@@ -808,8 +825,6 @@ These control startup behaviour and are read before the YAML config is loaded.
 | `OLLA_LOG_MAX_BACKUPS` | `7` | Number of rotated log files to keep. |
 | `OLLA_LOG_MAX_AGE_DAYS` | `14` | Maximum age in days for rotated log files before they're pruned. |
 | `OLLA_THEME` | `default` | Console theme name. Affects coloured output of the styled logger. |
-
-`--validate-config` has no environment variable equivalent - it's a CLI flag only. See [Validating configuration](#validating-configuration) below.
 
 ### Server
 
@@ -867,6 +882,7 @@ The variables below override the `logging:` config section and take effect **aft
 |---|---|---|
 | `OLLA_MODEL_REGISTRY_TYPE` | `model_registry.type` | Currently only `memory`. |
 | `OLLA_MODEL_UNIFIER_ENABLED` | `model_registry.enable_unifier` | `true`/`false`. |
+| `OLLA_MODEL_UNIFIER_CACHE_TTL` | `model_registry.unification.cache_ttl` | Go duration string. |
 
 ### Translators
 
@@ -947,14 +963,12 @@ proxy:
   # DEPRECATED as of v0.0.16 - retry is now automatic
   # max_retries: 3
   # retry_backoff: 1s
-  # stream_buffer_size: 8192  # Unset: the engine default applies (Olla 64KiB, Sherpa 8KiB)
+  stream_buffer_size: 8192
 
 discovery:
   type: "static"
-  refresh_interval: 30s
   model_discovery:
     enabled: true
-    interval: 5m
     timeout: 30s
     concurrent_workers: 5
     retry_attempts: 3
@@ -972,8 +986,11 @@ model_registry:
       discovery_timeout: 2s
       discovery_refresh_on_miss: false
   unification:
+    enabled: true
     stale_threshold: 24h
     cleanup_interval: 10m
+    cache_ttl: 10m
+    custom_rules: []
 
 translators:
   anthropic:
@@ -1012,22 +1029,6 @@ Additionally, Olla's `Validate()` method catches dangerous zero or empty configu
 - `discovery.type` is empty
 - `server.port` is zero or negative
 - When `model_discovery.enabled` is `true`: `interval`, `concurrent_workers`, or `timeout` is zero
-
-### Validating configuration
-
-Run `olla --validate-config` (optionally with `-c <path>`) to check `config.yaml`, `config/models.yaml` and every provider profile without starting the server:
-
-```text
-Olla Configuration Validation
-==============================
-[OK]   config.yaml  loaded from config/config.local.yaml
-[OK]   models.yaml  loaded from config/models.yaml
-[OK]   profiles     11 profile(s) loaded
-
-Result: PASS - all configuration files are valid
-```
-
-Each line is `[OK]`, `[WARN]` (usable but with issues, e.g. a `models.yaml` candidate that failed to parse before a later candidate succeeded), or `[FAIL]` (unusable). Exit code is `0` only when everything is clean; `1` if any file that exists fails to parse or is unusable. This is stricter than the running server, which warns and falls back to defaults for the same failures rather than refusing to start. Use it in CI or as a pre-restart check before deploying a config change.
 
 ## Next Steps
 

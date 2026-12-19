@@ -38,13 +38,12 @@ proxy:
   response_timeout: 900s  # 15 minutes for longer generations
   read_timeout: 300s
   load_balancer: "priority" # Available: round-robin, least-connections, priority
-  # stream_buffer_size: 8192 # Unset: the engine default applies (Olla 64KiB, Sherpa 8KiB)
+  stream_buffer_size: 8192
   # Note: retry is automatic and tuned internally; there is no max_retries /
   # retry_backoff to set here.
 
 discovery:
   type: "static"
-  refresh_interval: 30s
   static:
     endpoints:
       # LM Studio endpoint - adjust URL based on your platform
@@ -74,7 +73,6 @@ discovery:
 
   model_discovery:
     enabled: true
-    interval: 5m
     timeout: 30s
     concurrent_workers: 5
     retry_attempts: 3
@@ -84,6 +82,7 @@ model_registry:
   type: "memory"
   enable_unifier: true
   unification:
+    enabled: true
     stale_threshold: 24h  # how long to keep models in memory after last seen
     cleanup_interval: 10m  # how often to check for stale models
 

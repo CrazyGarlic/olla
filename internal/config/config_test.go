@@ -1064,9 +1064,6 @@ func TestDefaultConfig_ModelDiscovery(t *testing.T) {
 	if !md.Enabled {
 		t.Error("Expected ModelDiscovery.Enabled to be true by default")
 	}
-	if md.Interval != 5*time.Minute {
-		t.Errorf("Expected Interval 5m, got %v", md.Interval)
-	}
 	if md.Timeout != 30*time.Second {
 		t.Errorf("Expected Timeout 30s, got %v", md.Timeout)
 	}
@@ -1152,8 +1149,8 @@ func TestConfigValidate_RejectsEmptyFields(t *testing.T) {
 }
 
 // TestConfigValidate_ModelDiscoveryEnabled checks that Validate() rejects
-// zero values for interval, workers, and timeout when model discovery is on,
-// since those would cause a ticker panic or immediate context expiry at runtime.
+// zero values for workers and timeout when model discovery is on, since those
+// would cause an errgroup panic or immediate context expiry at runtime.
 func TestConfigValidate_ModelDiscoveryEnabled(t *testing.T) {
 	t.Parallel()
 
@@ -1162,11 +1159,6 @@ func TestConfigValidate_ModelDiscoveryEnabled(t *testing.T) {
 		modify      func(*ModelDiscoveryConfig)
 		errContains string
 	}{
-		{
-			name:        "zero interval",
-			modify:      func(md *ModelDiscoveryConfig) { md.Interval = 0 },
-			errContains: "interval",
-		},
 		{
 			name:        "zero concurrent_workers",
 			modify:      func(md *ModelDiscoveryConfig) { md.ConcurrentWorkers = 0 },
@@ -1199,7 +1191,7 @@ func TestConfigValidate_ModelDiscoveryEnabled(t *testing.T) {
 }
 
 // TestConfigValidate_ModelDiscoveryDisabled confirms that zero values for
-// interval, workers, and timeout are accepted when model discovery is off —
+// workers and timeout are accepted when model discovery is off —
 // operators may disable discovery entirely in production.
 func TestConfigValidate_ModelDiscoveryDisabled(t *testing.T) {
 	t.Parallel()
@@ -1207,7 +1199,6 @@ func TestConfigValidate_ModelDiscoveryDisabled(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Discovery.ModelDiscovery = ModelDiscoveryConfig{
 		Enabled:           false,
-		Interval:          0,
 		Timeout:           0,
 		ConcurrentWorkers: 0,
 	}
@@ -1617,23 +1608,5 @@ func TestEnvOverrides_NewTunables(t *testing.T) {
 				t.Errorf("%s=%s was not applied: got %+v", tc.envVar, tc.value, cfg.Proxy)
 			}
 		})
-	}
-}
-
-// TestEnvOverride_ModelUnifierEnabled is the regression test for
-// OLLA_MODEL_UNIFIER_ENABLED: it must flip the live ModelRegistry.EnableUnifier
-// toggle. It used to also write into a dead Unification.Enabled field, which
-// was deleted, but the env var itself - the only way to set this toggle
-// without editing config.yaml (e.g. container deployments) - must keep working.
-func TestEnvOverride_ModelUnifierEnabled(t *testing.T) {
-	t.Setenv("OLLA_MODEL_UNIFIER_ENABLED", "false")
-
-	cfg, err := Load()
-	if err != nil {
-		t.Fatalf("Load failed: %v", err)
-	}
-
-	if cfg.ModelRegistry.EnableUnifier {
-		t.Error("OLLA_MODEL_UNIFIER_ENABLED=false did not flip ModelRegistry.EnableUnifier")
 	}
 }

@@ -58,18 +58,6 @@ extra_css:
   - stylesheets/extra.css
   - stylesheets/nightowl.css
 
-copyright: >
-  Olla is an open-source project by <a href="https://tensorfoundry.io" target="_blank" rel="noopener">TensorFoundry</a>
-
-extra:
-  social:
-    - icon: fontawesome/solid/globe
-      link: https://tensorfoundry.io
-      name: TensorFoundry
-    - icon: fontawesome/brands/github
-      link: https://github.com/thushan/olla
-      name: Olla on GitHub
-
 markdown_extensions:
   - abbr
   - admonition
@@ -127,7 +115,6 @@ nav:
       - FAQ: faq.md
       - Notes: notes/overview.md
       - Usage: usage.md
-      - Release Notes: about/release-notes.md
       - About: about.md
       - Compare:
         - Overview: compare/overview.md
@@ -156,7 +143,6 @@ nav:
           - Provider Metrics: concepts/provider-metrics.md
   - Configuration:
       - Overview: configuration/overview.md
-      - Admin Dashboard: configuration/dashboard.md
       - Endpoint Auth: configuration/endpoint-auth.md
       - Remote Backends (Experimental): configuration/endpoint-auth-remote.md
       - Filters: configuration/filters.md
@@ -185,11 +171,9 @@ nav:
         - Frontends:
             - OpenWebUI + Ollama: integrations/frontend/openwebui.md
             - OpenWebUI + OpenAI: integrations/frontend/openwebui-openai.md
-        - Agents:
             - Claude Code: integrations/frontend/claude-code.md
             - OpenCode: integrations/frontend/opencode.md
             - Crush CLI: integrations/frontend/crush-cli.md
-            - Hermes Agent: integrations/frontend/hermes-agent.md
         - API Translation:
             - Anthropic: integrations/api-translation/anthropic.md
   - Development:

@@ -40,7 +40,7 @@ import (
 	"github.com/thushan/olla/internal/adapter/health"
 	proxyconfig "github.com/thushan/olla/internal/adapter/proxy/config"
 	"github.com/thushan/olla/internal/adapter/proxy/core"
-	"github.com/thushan/olla/internal/adapter/resilience"
+	"github.com/thushan/olla/internal/adapter/proxy/slots"
 	"github.com/thushan/olla/internal/core/domain"
 	"github.com/thushan/olla/internal/core/ports"
 	"github.com/thushan/olla/internal/logger"
@@ -57,19 +57,6 @@ const (
 
 	// Circuit breaker threshold higher than health checker for tolerance
 	circuitBreakerThreshold = 5 // vs health.DefaultCircuitBreakerThreshold (3)
-
-	// HalfOpenStaleness bounds how long a single in-flight half-open probe can
-	// gate out further probes before the slot is handed to a replacement caller.
-	// This governs proxied inference requests, not health probes: TTFT alone
-	// routinely exceeds a second on a cold or busy backend, and engine-side
-	// timeouts run to minutes, so a sub-second window (as used by the health
-	// checker's own sub-second /health probes) would misclassify a healthy
-	// streaming probe as hung. 30s is sized to the same order of magnitude as
-	// ResponseHeaderTimeout - long enough that a normal inference response
-	// header arrives well within it, short enough that a truly hung probe
-	// doesn't wedge the endpoint for long. Deliberately not copied from
-	// health.CircuitBreaker, whose constant answers a different question.
-	HalfOpenStaleness = 30 * time.Second
 )
 
 // Service implements the Olla proxy - optimised for high performance and resilience
@@ -101,13 +88,13 @@ type connectionPool struct {
 	healthy   int64 // atomic: 0=unhealthy, 1=healthy
 }
 
-// circuitBreaker is a local alias for the shared closed/open/half-open state
-// machine in internal/adapter/resilience - kept as a distinct name so this
-// package's call sites and tests don't need renaming. See GetCircuitBreaker
-// for the threshold/openDuration this package configures it with, and the
-// comment above IsOpen's old home (now on resilience.Breaker) for why a
-// second, independent copy of this state machine existed here at all.
-type circuitBreaker = resilience.Breaker
+// circuitBreaker prevents overwhelming failing endpoints
+type circuitBreaker struct {
+	failures    int64 // atomic
+	lastFailure int64 // atomic
+	state       int64 // atomic: 0=closed, 1=open, 2=half-open
+	threshold   int64
+}
 
 // NewService creates a new Olla proxy service
 func NewService(
@@ -135,7 +122,7 @@ func NewService(
 		configuration.IdleConnTimeout = proxyconfig.OllaDefaultIdleConnTimeout
 	}
 	if configuration.ReadTimeout == 0 {
-		configuration.ReadTimeout = proxyconfig.OllaDefaultReadTimeout
+		configuration.ReadTimeout = proxyconfig.DefaultReadTimeout
 	}
 
 	base := core.NewBaseProxyComponents(discoveryService, selector, statsCollector, metricsExtractor, logger)
@@ -206,13 +193,6 @@ func createOptimisedTransport(config *Configuration) *http.Transport {
 	}
 }
 
-// Configuration returns the effective, fully-defaulted configuration currently in
-// use. Exposed for diagnostics and for tests that verify factory-supplied defaults
-// actually reach the engine rather than getting overwritten upstream.
-func (s *Service) Configuration() *Configuration {
-	return s.configuration.Load()
-}
-
 // getOrCreateEndpointPool returns a connection pool for the endpoint.
 // LoadOrCompute guarantees the transport is constructed at most once per endpoint key,
 // preventing wasted allocations when multiple goroutines race on first use.
@@ -234,37 +214,47 @@ func (s *Service) getOrCreateEndpointPool(endpoint string) *connectionPool {
 // under concurrent first-use, avoiding a redundant allocation race.
 func (s *Service) GetCircuitBreaker(endpoint string) *circuitBreaker {
 	cb, _ := s.circuitBreakers.LoadOrCompute(endpoint, func() (*circuitBreaker, bool) {
-		return resilience.New(resilience.Config{
-			FailureThreshold: circuitBreakerThreshold,
-			OpenDuration:     health.DefaultCircuitBreakerTimeout,
-		}), false
+		return &circuitBreaker{
+			threshold: circuitBreakerThreshold,
+			state:     0, // closed
+		}, false
 	})
 	return cb
 }
 
-// Circuit breaker usage
-//
-// This is the second of two layers of failure protection, and it rarely
-// gets the chance to open on the most common failure class: a
-// connection-refused error is handled one layer up, in
-// core.RetryHandler.handleConnectionFailure, which demotes the endpoint to
-// offline via the health-check path after a single failure - well before
-// this breaker's 5-failure threshold could accumulate. That demotion is
-// intentional layering, not something that makes this breaker redundant: it
-// governs a different failure class. A backend that accepts the TCP
-// connection but then hangs or blows past ResponseHeaderTimeout never hits
-// handleConnectionFailure at all (the connection succeeded), so this
-// breaker is what actually protects against that class in practice -
-// hangs and slow/unresponsive backends, not down ones.
-//
-// The state machine itself (closed/open/half-open, single-flight probe
-// gating, stale-handover, ABA-safe attempt tokens) lives in
-// resilience.Breaker, shared with adapter/health's circuit breaker - see
-// that package for the mechanics. Call sites here pass HalfOpenStaleness
-// (see its doc comment above) as the probe-staleness window on every
-// IsOpen call, since that value is fixed per endpoint in this package
-// rather than derived per call the way adapter/health derives it from
-// CheckTimeout.
+// Circuit breaker methods
+func (cb *circuitBreaker) IsOpen() bool {
+	state := atomic.LoadInt64(&cb.state)
+	if state != 1 {
+		return false
+	}
+
+	// Check if timeout has passed
+	lastFailure := atomic.LoadInt64(&cb.lastFailure)
+	if time.Since(time.Unix(0, lastFailure)) > health.DefaultCircuitBreakerTimeout {
+		// Try half-open state
+		if atomic.CompareAndSwapInt64(&cb.state, 1, 2) {
+			// State transition: Open -> Half-open
+			return false
+		}
+	}
+
+	return true
+}
+
+func (cb *circuitBreaker) RecordSuccess() {
+	atomic.StoreInt64(&cb.failures, 0)
+	atomic.StoreInt64(&cb.state, 0) // closed
+}
+
+func (cb *circuitBreaker) RecordFailure() {
+	failures := atomic.AddInt64(&cb.failures, 1)
+	atomic.StoreInt64(&cb.lastFailure, time.Now().UnixNano())
+
+	if failures >= cb.threshold {
+		atomic.StoreInt64(&cb.state, 1) // open
+	}
+}
 
 // ProxyRequest handles incoming HTTP requests
 func (s *Service) ProxyRequest(ctx context.Context, w http.ResponseWriter, r *http.Request, stats *ports.RequestStats, rlog logger.StyledLogger) error {
@@ -279,6 +269,12 @@ func (s *Service) ProxyRequest(ctx context.Context, w http.ResponseWriter, r *ht
 // ProxyRequestToEndpoints delegates to retry-aware implementation
 func (s *Service) ProxyRequestToEndpoints(ctx context.Context, w http.ResponseWriter, r *http.Request, endpoints []*domain.Endpoint, stats *ports.RequestStats, rlog logger.StyledLogger) error {
 	return s.ProxyRequestToEndpointsWithRetry(ctx, w, r, endpoints, stats, rlog)
+}
+
+// SetSlotTable forwards the slot-aware dispatch table to the retry handler so
+// selection waits for a free slot on a box that has the model loaded.
+func (s *Service) SetSlotTable(t *slots.Table) {
+	s.retryHandler.SetSlotTable(t)
 }
 
 // prepareProxyRequest creates and prepares the proxy request with headers.
@@ -296,7 +292,7 @@ func (s *Service) prepareProxyRequest(ctx context.Context, r *http.Request, targ
 
 	// Add model header
 	if model, ok := ctx.Value(constants.ContextModelKey).(string); ok && model != "" {
-		proxyReq.Header.Set(constants.HeaderXModel, model)
+		proxyReq.Header.Set("X-Model", model)
 		stats.Model = model
 	}
 
@@ -366,13 +362,6 @@ func (s *Service) UpdateConfig(config ports.ProxyConfiguration) {
 	newConfig.ConnectionTimeout = config.GetConnectionTimeout()
 	newConfig.ConnectionKeepAlive = config.GetConnectionKeepAlive()
 	newConfig.ResponseTimeout = config.GetResponseTimeout()
-	// Getter-based defaults, same as every other field above. Overridden below
-	// with the raw (possibly zero) value when config is concretely an
-	// *olla.Configuration, so an unset field there resolves through Olla's own
-	// default instead of getting permanently stuck on whatever this generic
-	// getter defaulted to - the same class of bug factory.go's raw copy fixes
-	// for construction (F1). A foreign config type has no way to expose an
-	// undefaulted value, so it keeps using the getter here.
 	newConfig.ReadTimeout = config.GetReadTimeout()
 	newConfig.StreamBufferSize = config.GetStreamBufferSize()
 	newConfig.Profile = config.GetProxyProfile()
@@ -384,8 +373,6 @@ func (s *Service) UpdateConfig(config ports.ProxyConfiguration) {
 
 	// we try to get Olla-specific fields from incoming config if it's an *olla.Configuration
 	if ollaConfig, ok := config.(*Configuration); ok && ollaConfig != nil {
-		newConfig.ReadTimeout = ollaConfig.ReadTimeout
-		newConfig.StreamBufferSize = ollaConfig.StreamBufferSize
 		newConfig.MaxIdleConns = ollaConfig.MaxIdleConns
 		newConfig.IdleConnTimeout = ollaConfig.IdleConnTimeout
 		newConfig.MaxConnsPerHost = ollaConfig.MaxConnsPerHost
@@ -393,10 +380,10 @@ func (s *Service) UpdateConfig(config ports.ProxyConfiguration) {
 		newConfig.ResponseHeaderTimeout = ollaConfig.ResponseHeaderTimeout
 		newConfig.TLSHandshakeTimeout = ollaConfig.TLSHandshakeTimeout
 	} else if current != nil {
-		// fallback: preserve current Olla-specific pool tunables for non-Olla
-		// configs. Guard against a nil current pointer - only reachable if
-		// UpdateConfig is called on a zero-value Service (e.g. in tests)
-		// before NewService stores the initial configuration.
+		// fallback: preserve current Olla-specific settings for non-Olla configs.
+		// Guard against a nil current pointer — only reachable if UpdateConfig is
+		// called on a zero-value Service (e.g. in tests) before NewService stores
+		// the initial configuration.
 		newConfig.MaxIdleConns = current.MaxIdleConns
 		newConfig.IdleConnTimeout = current.IdleConnTimeout
 		newConfig.MaxConnsPerHost = current.MaxConnsPerHost
@@ -465,8 +452,9 @@ func (s *Service) cleanupUnusedResources() {
 	s.circuitBreakers.Range(func(endpoint string, cb *circuitBreaker) bool {
 		if !endpointExists[endpoint] {
 			// Also check if circuit breaker is closed and hasn't failed recently
-			lastFailure := cb.LastFailureNanos()
-			if !cb.Tripped() && (lastFailure == 0 || now-lastFailure > staleThreshold) {
+			state := atomic.LoadInt64(&cb.state)
+			lastFailure := atomic.LoadInt64(&cb.lastFailure)
+			if state == 0 && (lastFailure == 0 || now-lastFailure > staleThreshold) {
 				s.circuitBreakers.Delete(endpoint)
 				cbRemoved++
 			}

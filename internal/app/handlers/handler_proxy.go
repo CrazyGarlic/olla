@@ -3,14 +3,12 @@ package handlers
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"time"
 
 	"github.com/thushan/olla/internal/adapter/balancer"
-	"github.com/thushan/olla/internal/adapter/proxy/core"
 	"github.com/thushan/olla/internal/app/middleware"
 	"github.com/thushan/olla/internal/core/constants"
 	"github.com/thushan/olla/internal/core/domain"
@@ -20,28 +18,21 @@ import (
 )
 
 type proxyRequest struct {
-	requestLogger            logger.StyledLogger
-	stats                    *ports.RequestStats
-	profile                  *domain.RequestProfile
-	clientIP                 string
-	targetPath               string
-	model                    string
-	contentType              string
-	method                   string
-	path                     string
-	query                    string
-	userAgent                string
-	translatorMode           constants.TranslatorMode
-	translatorFallbackReason string
-	// stickyOutcome, stickySource, and sessionID are populated after endpoint
-	// selection so the routing outcome is visible in completed-request log lines.
-	// sessionID must only appear at DEBUG because client-supplied IDs are user data.
-	stickyOutcome string
-	stickySource  string
-	sessionID     string
-	contentLength int64
-	hadError      bool
-	isStreaming   bool
+	requestLogger  logger.StyledLogger
+	stats          *ports.RequestStats
+	profile        *domain.RequestProfile
+	clientIP       string
+	targetPath     string
+	model          string
+	contentType    string
+	method         string
+	path           string
+	query          string
+	userAgent      string
+	translatorMode constants.TranslatorMode
+	contentLength  int64
+	hadError       bool
+	isStreaming    bool
 }
 
 func (a *Application) proxyHandler(w http.ResponseWriter, r *http.Request) {
@@ -64,100 +55,20 @@ func (a *Application) proxyHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.dispatchToEndpoints(ctx, w, r, pr, endpoints, "")
-}
-
-// dispatchToEndpoints is the shared tail of proxyHandler and providerProxyHandler:
-// forward to the proxy engine when endpoints were selected, or fail fast with the
-// correct status when selection produced none. Consolidating this here means a
-// routing rejection (#191) is honoured identically regardless of which route the
-// request came in on, instead of each handler drifting its own empty-endpoint handling.
-func (a *Application) dispatchToEndpoints(ctx context.Context, w http.ResponseWriter, r *http.Request, pr *proxyRequest, endpoints []*domain.Endpoint, providerType string) {
-	if len(endpoints) == 0 {
-		a.writeNoRoutableEndpoints(w, r, pr, providerType)
-		return
-	}
+	a.logRequestStart(pr, len(endpoints))
 
 	// Strip the route prefix before forwarding to the backend.
 	// Without this, BuildTargetURL receives the full /olla/proxy/... path and
 	// GetProxyPrefix() returns "route_prefix" (a context key name, not a URL path),
-	// so its StripPrefix is a no-op.
+	// so its StripPrefix is a no-op. This mirrors providerProxyHandler (line 100).
 	r.URL.Path = pr.targetPath
 
-	a.logRequestStart(pr, len(endpoints))
+	err = a.executeProxyRequest(ctx, w, r, endpoints, pr)
 
-	// Wrap w once so both the proxy engine and handleProxyError observe the same
-	// commit signal. RetryHandler.ExecuteWithRetry wraps it again internally, which
-	// is harmless: both trackers read the same underlying writes, and Unwrap() lets
-	// http.NewResponseController chain through both layers to reach the real flusher.
-	tracker := core.NewResponseStartedWriter(w)
-
-	err := a.executeProxyRequest(ctx, tracker, r, endpoints, pr)
-	pr.captureStickyOutcome(ctx, r)
 	a.logRequestResult(pr, err)
 
 	if err != nil {
-		a.handleProxyError(tracker, err)
-	}
-}
-
-// writeNoRoutableEndpoints short-circuits a request when endpoint selection produced
-// zero candidates, instead of letting it fall through to the proxy engine (which would
-// either proxy to a compatible-but-wrong backend, or return a generic 502/404 that hides
-// the actual routing verdict). A rejection routing decision takes priority: it carries
-// the precise status code and reason (strict model_not_found gives 404). Without a
-// decision we keep the historical per-route defaults.
-func (a *Application) writeNoRoutableEndpoints(w http.ResponseWriter, r *http.Request, pr *proxyRequest, providerType string) {
-	var decision *domain.ModelRoutingDecision
-	if pr.profile != nil {
-		decision = pr.profile.RoutingDecision
-	}
-
-	var status int
-	var reason string
-
-	switch {
-	case decision != nil && decision.StatusCode >= http.StatusBadRequest:
-		status = decision.StatusCode
-		reason = decision.Reason
-		pr.stats.RoutingDecision = decision
-	case providerType != "":
-		// no decision was recorded (e.g. modelRegistry unset), so preserve the
-		// precise provider-route message rather than a vague generic one.
-		status = http.StatusNotFound
-		reason = fmt.Sprintf("No %s endpoints available", providerType)
-	default:
-		status = http.StatusServiceUnavailable
-		reason = "no healthy endpoints available"
-	}
-
-	// Preserve normal request telemetry (client_ip, model, duration, routing fields)
-	// even though we're short-circuiting before the proxy engine ever runs. Logged as
-	// an explicit rejection rather than logRequestResult's "completed", so a fail-fast
-	// 404/503 is never mistaken for a successful proxy in the logs (#191).
-	a.logRequestStart(pr, 0)
-	pr.captureStickyOutcome(r.Context(), r)
-	a.logRequestRejected(pr, status)
-
-	// Headers must be set before http.Error, which calls WriteHeader.
-	a.setStickyResponseHeadersFromRequest(w, r)
-	a.setRoutingDecisionHeaders(w, decision)
-
-	http.Error(w, reason, status)
-}
-
-// setRoutingDecisionHeaders writes the X-Olla-Routing-* observability headers from
-// a routing decision. Shared by writeNoRoutableEndpoints and the translation route's
-// zero-endpoint rejection so a decision-aware rejection carries the same headers
-// regardless of which route produced it (#191).
-func (a *Application) setRoutingDecisionHeaders(w http.ResponseWriter, decision *domain.ModelRoutingDecision) {
-	if decision == nil {
-		return
-	}
-	w.Header().Set(constants.HeaderXOllaRoutingStrategy, decision.Strategy)
-	w.Header().Set(constants.HeaderXOllaRoutingDecision, decision.Action)
-	if decision.Reason != "" {
-		w.Header().Set(constants.HeaderXOllaRoutingReason, decision.Reason)
+		a.handleProxyError(w, err)
 	}
 }
 
@@ -219,20 +130,6 @@ func (a *Application) analyzeRequest(ctx context.Context, r *http.Request, pr *p
 	}
 
 	pr.stats.PathResolutionMs = time.Since(pathResolutionStart).Milliseconds()
-}
-
-// captureStickyOutcome copies the sticky session result and the client-supplied session id
-// into pr so logRequestResult surfaces them. Every handler that logs a completed request
-// must call this after endpoint selection; without it, provider routes silently drop the
-// fields from their "Request completed" log line (#178, regression from #139).
-// The outcome pointer is allocated in injectStickyKeyWithBody and filled by the balancer
-// wrapper before Select() returns, so no lock is needed here.
-func (pr *proxyRequest) captureStickyOutcome(ctx context.Context, r *http.Request) {
-	if outcome, ok := ctx.Value(constants.ContextStickyOutcomeKey).(*balancer.StickyOutcome); ok && outcome != nil {
-		pr.stickyOutcome = outcome.Result
-		pr.stickySource = outcome.Source
-	}
-	pr.sessionID = r.Header.Get(constants.HeaderXOllaSessionID)
 }
 
 // injectStickyKey computes the affinity key for this request and injects it into the context.
@@ -319,6 +216,13 @@ func (a *Application) getCompatibleEndpoints(ctx context.Context, pr *proxyReque
 
 	compatibleEndpoints := a.filterEndpointsByProfile(endpoints, pr.profile, pr.requestLogger)
 
+	// filterEndpointsByProfile records the routing decision on the profile; carry
+	// it into stats so the request's structured log can report which node was
+	// selected (or why the request was rejected) alongside the model.
+	if pr.profile != nil && pr.profile.RoutingDecision != nil {
+		pr.stats.RoutingDecision = pr.profile.RoutingDecision
+	}
+
 	return compatibleEndpoints, nil
 }
 
@@ -357,7 +261,10 @@ func (a *Application) logRequestStart(pr *proxyRequest, endpointCount int) {
 		logFields = append(logFields, "translator_mode", string(pr.translatorMode))
 	}
 
-	pr.requestLogger.Info("Request received", logFields...)
+	// The dispatch line below is debug-level on purpose: the "Request completed"
+	// record is the single info-level lifecycle record per request, so a
+	// noisy "Request received" sibling at info level would break that invariant.
+	pr.requestLogger.Debug("Request received", logFields...)
 
 	// Log additional details at DEBUG level
 	debugFields := []any{
@@ -368,40 +275,6 @@ func (a *Application) logRequestStart(pr *proxyRequest, endpointCount int) {
 	}
 
 	pr.requestLogger.Debug("Request details", debugFields...)
-}
-
-// logRequestRejected records a request that never reached the proxy engine because
-// endpoint selection produced no routable target. Kept distinct from logRequestResult's
-// "completed"/"failed" outcomes so a fail-fast rejection (e.g. strict model_not_found)
-// is surfaced as a rejection rather than a successful completion (#191).
-func (a *Application) logRequestRejected(pr *proxyRequest, status int) {
-	duration := time.Since(pr.stats.StartTime)
-
-	logFields := []any{
-		"client_ip", pr.clientIP,
-		"path", pr.path,
-		"status", status,
-		"duration_ms", duration.Milliseconds(),
-	}
-
-	if pr.model != "" {
-		logFields = append(logFields, "model", pr.model)
-	}
-
-	// routing fields explain why nothing was routable (strategy/action/reason)
-	if rd := pr.stats.RoutingDecision; rd != nil {
-		if rd.Strategy != "" {
-			logFields = append(logFields, "routing_strategy", rd.Strategy)
-		}
-		if rd.Action != "" {
-			logFields = append(logFields, "routing_action", rd.Action)
-		}
-		if rd.Reason != "" {
-			logFields = append(logFields, "routing_reason", rd.Reason)
-		}
-	}
-
-	pr.requestLogger.Warn("Request rejected", logFields...)
 }
 
 func (a *Application) logRequestResult(pr *proxyRequest, err error) {
@@ -416,7 +289,10 @@ func (a *Application) logRequestResult(pr *proxyRequest, err error) {
 			"endpoint", pr.stats.EndpointName,
 			"duration_ms", duration.Milliseconds(),
 			"status", "completed",
+			"upstream_status", pr.stats.UpstreamStatus,
 		}
+
+		infoFields = append(infoFields, routingLogFields(pr)...)
 
 		if pr.model != "" {
 			infoFields = append(infoFields, "model", pr.model)
@@ -449,40 +325,6 @@ func (a *Application) logRequestResult(pr *proxyRequest, err error) {
 			if pm.TTFTMs > 0 {
 				infoFields = append(infoFields, "ttft_ms", pm.TTFTMs)
 			}
-			// the model the backend actually ran, which can differ from the requested alias
-			if pm.Model != "" {
-				infoFields = append(infoFields, "provider_model", pm.Model)
-			}
-		}
-
-		// routing fields at INFO so operators can see the strategy without enabling DEBUG
-		if rd := pr.stats.RoutingDecision; rd != nil {
-			if rd.Strategy != "" {
-				infoFields = append(infoFields, "routing_strategy", rd.Strategy)
-			}
-			if rd.Action != "" {
-				infoFields = append(infoFields, "routing_action", rd.Action)
-			}
-			if rd.Reason != "" {
-				infoFields = append(infoFields, "routing_reason", rd.Reason)
-			}
-		}
-
-		// "disabled" carries no signal; omit it to avoid noise in deployments without sticky sessions
-		if pr.stickyOutcome != "" && pr.stickyOutcome != "disabled" {
-			infoFields = append(infoFields, "sticky_outcome", pr.stickyOutcome)
-		}
-
-		// the client-supplied session id, logged alongside the outcome so affinity
-		// routing can be traced without enabling DEBUG
-		if pr.sessionID != "" {
-			infoFields = append(infoFields, "session_id", pr.sessionID)
-		}
-
-		// FallbackReasonNone is the empty string (passthrough succeeded); omit it
-		// because it would appear on the majority of requests and adds no signal
-		if pr.translatorFallbackReason != "" {
-			infoFields = append(infoFields, "fallback_reason", pr.translatorFallbackReason)
 		}
 
 		pr.requestLogger.Info("Request completed", infoFields...)
@@ -501,6 +343,7 @@ func (a *Application) buildLogFields(pr *proxyRequest, duration time.Duration) [
 		"total_bytes", pr.stats.TotalBytes,
 		"duration_ms", duration.Milliseconds(),
 		"latency_ms", pr.stats.Latency,
+		"upstream_status", pr.stats.UpstreamStatus,
 		"request_processing_ms", pr.stats.RequestProcessingMs,
 		"backend_response_ms", pr.stats.BackendResponseMs,
 		"first_data_ms", pr.stats.FirstDataMs,
@@ -508,20 +351,11 @@ func (a *Application) buildLogFields(pr *proxyRequest, duration time.Duration) [
 		"header_processing_ms", pr.stats.HeaderProcessingMs,
 		"path_resolution_ms", pr.stats.PathResolutionMs,
 		"selection_ms", pr.stats.SelectionMs,
+		"slot_wait_ms", pr.stats.SlotWaitMs,
 	}
 
 	if pr.stats.EndpointName == "" {
 		fields = append(fields, "target_path", pr.targetPath)
-	}
-
-	// "none" means no sticky session is active, which adds no useful signal at DEBUG
-	if pr.stickySource != "" && pr.stickySource != "none" {
-		fields = append(fields, "sticky_source", pr.stickySource)
-	}
-	// also carried here so failed requests and the detailed metrics line keep
-	// the session id (the success path logs it at INFO)
-	if pr.sessionID != "" {
-		fields = append(fields, "session_id", pr.sessionID)
 	}
 
 	// Add provider metrics if available (detailed view)
@@ -556,7 +390,42 @@ func (a *Application) buildLogFields(pr *proxyRequest, duration time.Duration) [
 		}
 	}
 
+	fields = append(fields, routingLogFields(pr)...)
+
 	return fields
+}
+
+// routingLogFields returns the routing decision fields for a structured log
+// record. routing_reason is a human-readable description of why the router
+// picked (or rejected) the node, naming the fact rather than restating a
+// generic constant.
+func routingLogFields(pr *proxyRequest) []any {
+	fields := []any{}
+	if pr.stats.RoutingDecision == nil {
+		return fields
+	}
+
+	decision := pr.stats.RoutingDecision
+	return append(fields,
+		"routing_strategy", decision.Strategy,
+		"routing_decision", decision.Action,
+		"routing_reason", routingReasonLog(decision, pr.model),
+	)
+}
+
+func routingReasonLog(decision *domain.ModelRoutingDecision, model string) string {
+	if decision == nil {
+		return ""
+	}
+
+	switch decision.Reason {
+	case constants.RoutingReasonModelFound, constants.RoutingReasonModelFoundNoRefresh:
+		return fmt.Sprintf("%s strategy routed model %q", decision.Strategy, model)
+	case constants.RoutingReasonModelNotFound:
+		return fmt.Sprintf("%s strategy rejected model %q: not found on any healthy node", decision.Strategy, model)
+	default:
+		return fmt.Sprintf("%s strategy: %s", decision.Strategy, decision.Reason)
+	}
 }
 
 func (a *Application) handleEndpointError(w http.ResponseWriter, pr *proxyRequest, err error) {
@@ -565,32 +434,12 @@ func (a *Application) handleEndpointError(w http.ResponseWriter, pr *proxyReques
 }
 
 // only send error response if we haven't started streaming yet.
-// w.Started() is the real "response already committed" signal: Header().Set does
-// not commit anything, only WriteHeader/Write do, so a Content-Type-presence check
-// used to let this guard misfire on any handler that set headers before failing.
-// This still prevents double-writing a response after a partial stream
-// (learned this the hard way when users got html error messages appended to their json).
-func (a *Application) handleProxyError(w *core.ResponseStartedWriter, err error) {
-	if w.Started() {
-		return
+// content-type check prevents double-writing response after partial stream
+// (learned this the hard way when users got html error messages appended to their json)
+func (a *Application) handleProxyError(w http.ResponseWriter, err error) {
+	if w.Header().Get(constants.HeaderContentType) == "" {
+		http.Error(w, fmt.Sprintf("Proxy error: %v", err), http.StatusBadGateway)
 	}
-
-	// A chunked (no Content-Length) request body that exceeds the configured
-	// cap is caught mid-read by the http.MaxBytesReader SizeValidator.CreateMiddleware
-	// installs on r.Body, not by the pre-check that handles known-Content-Length
-	// oversize requests. That surfaces here as a generic read error wrapped up
-	// through retry.go's body preservation - without this check it would fall
-	// through to a misleading 502, when the real cause is the same "body too
-	// large" condition the pre-check rejects with 413. Match that response
-	// exactly so the client sees one consistent envelope regardless of which
-	// path caught the oversize body.
-	var maxBytesErr *http.MaxBytesError
-	if errors.As(err, &maxBytesErr) {
-		http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
-		return
-	}
-
-	http.Error(w, fmt.Sprintf("Proxy error: %v", err), http.StatusBadGateway)
 }
 
 func (a *Application) stripRoutePrefix(ctx context.Context, path string) string {
@@ -618,17 +467,6 @@ func (a *Application) filterEndpointsByProfile(endpoints []*domain.Endpoint, pro
 		}
 
 		if len(compatible) == 0 {
-			if profile.FailClosedOnNoMatch {
-				// Provider-scoped request (e.g. /olla/vllm/) with zero healthy
-				// endpoints of that type: return the empty set so the caller's
-				// existing no-routable-endpoints path produces a proper 404/503,
-				// instead of silently crossing into another provider type.
-				logger.Warn("No compatible endpoints found for provider-scoped path, failing closed",
-					"path", profile.Path,
-					"supported_by", profile.SupportedBy,
-					"total_endpoints", len(endpoints))
-				return nil
-			}
 			logger.Warn("No compatible endpoints found for path, falling back to all endpoints",
 				"path", profile.Path,
 				"supported_by", profile.SupportedBy,
@@ -719,7 +557,14 @@ func (a *Application) resolveAliasEndpoints(ctx context.Context, profile *domain
 			logFields...)
 
 		// fall through to standard routing in case the alias name itself is a known model
-		return a.routeByAliasName(ctx, aliasName, profile, candidates)
+		routableEndpoints, decision, routeErr := a.modelRegistry.GetRoutableEndpointsForModel(ctx, aliasName, candidates)
+		if decision != nil {
+			profile.RoutingDecision = decision
+		}
+		if routeErr != nil || len(routableEndpoints) == 0 {
+			return candidates
+		}
+		return routableEndpoints
 	}
 
 	// filter candidates to only those that have one of the aliased models
@@ -734,18 +579,7 @@ func (a *Application) resolveAliasEndpoints(ctx context.Context, profile *domain
 		logger.Warn("No healthy endpoints found for model alias",
 			"alias", aliasName,
 			"resolved_endpoints", len(endpointToModel))
-
-		// The alias resolved to real target models, but none of them are on a healthy/
-		// compatible candidate. Rather than synthesising a rejection here, consult the
-		// routing strategy for the alias name itself, exactly like the "resolved to no
-		// endpoints at all" branch above - this is what lets optimistic routing with
-		// fallback_behavior: all substitute a different endpoint instead of the request
-		// being unconditionally rejected (#191 follow-up). Trade-off accepted: the
-		// resulting rejection reason/status is whatever the registry reports for an
-		// unknown model (typically model_not_found/404) rather than the alias-specific
-		// model_unavailable/503 this branch used to synthesise; consistency with the
-		// policy engine wins over status-code precision.
-		return a.routeByAliasName(ctx, aliasName, profile, candidates)
+		return []*domain.Endpoint{}
 	}
 
 	// store the rewrite map in the profile for use during request proxying
@@ -755,57 +589,12 @@ func (a *Application) resolveAliasEndpoints(ctx context.Context, profile *domain
 	profile.RoutingDecision = ports.NewRoutingDecision("alias", ports.RoutingActionRouted,
 		fmt.Sprintf("alias %q resolved to %d endpoint(s)", aliasName, len(aliasEndpoints)))
 
-	// collect unique actual model names so the log shows what the backends serve,
-	// not just the alias name the client requested
-	actualModels := make([]string, 0, len(endpointToModel))
-	seen := make(map[string]struct{}, len(endpointToModel))
-	for _, m := range endpointToModel {
-		if _, dup := seen[m]; !dup {
-			seen[m] = struct{}{}
-			actualModels = append(actualModels, m)
-		}
-	}
-
 	logger.Info("Model alias resolved",
 		"alias", aliasName,
 		"matched_endpoints", len(aliasEndpoints),
-		"actual_models", actualModels,
 		"total_candidates", len(candidates))
 
 	return aliasEndpoints
-}
-
-// routeByAliasName is the shared tail for both resolveAliasEndpoints fallback paths:
-// alias resolution producing no endpoints at all, and alias resolution producing
-// endpoints that don't intersect the healthy/compatible candidate set. Both cases treat
-// the alias name as if it were a plain model name and hand the decision to the configured
-// routing strategy, rather than the handler synthesising its own rejection - this is what
-// lets fallback_behavior: all under optimistic routing substitute a different endpoint
-// instead of always rejecting (#191 follow-up). It does NOT set the alias rewrite map:
-// any endpoints returned here were not confirmed to serve one of the alias's actual
-// target models, so the proxy must forward the original request body unchanged.
-func (a *Application) routeByAliasName(ctx context.Context, aliasName string, profile *domain.RequestProfile, candidates []*domain.Endpoint) []*domain.Endpoint {
-	routableEndpoints, decision, routeErr := a.modelRegistry.GetRoutableEndpointsForModel(ctx, aliasName, candidates)
-	if decision != nil {
-		profile.RoutingDecision = decision
-	}
-
-	// A rejection must fail fast exactly like the non-alias path in filterEndpointsByProfile.
-	// Returning candidates here would silently proxy to a compatible-but-wrong backend and
-	// ignore the routing verdict (#191). Keyed on status code rather than the "rejected"
-	// action string because writeNoRoutableEndpoints uses the same status-code contract,
-	// and not every registry implementation reports rejections as "rejected" -
-	// MemoryModelRegistry's base GetRoutableEndpointsForModel uses "no_model"/"no_healthy"
-	// with 404/503. Keying on the action string would silently miss those and reintroduce
-	// the bug this fix closes.
-	if decision != nil && decision.StatusCode >= http.StatusBadRequest {
-		return []*domain.Endpoint{}
-	}
-
-	if routeErr != nil || len(routableEndpoints) == 0 {
-		return candidates
-	}
-	return routableEndpoints
 }
 
 func (a *Application) filterEndpointsByCapabilities(endpoints []*domain.Endpoint, profile *domain.RequestProfile, logger logger.StyledLogger) []*domain.Endpoint {

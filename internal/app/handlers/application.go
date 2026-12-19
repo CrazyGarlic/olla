@@ -9,6 +9,7 @@ import (
 	"github.com/thushan/olla/internal/adapter/balancer"
 	"github.com/thushan/olla/internal/adapter/converter"
 	"github.com/thushan/olla/internal/adapter/inspector"
+	"github.com/thushan/olla/internal/adapter/proxy/slots"
 	"github.com/thushan/olla/internal/adapter/registry"
 	"github.com/thushan/olla/internal/adapter/registry/profile"
 	"github.com/thushan/olla/internal/adapter/security"
@@ -37,7 +38,8 @@ func (s *SecurityAdapters) CreateChainMiddleware() func(http.Handler) http.Handl
 	return func(next http.Handler) http.Handler {
 		// Wrap with logging so every proxy request is recorded regardless of which
 		// security path runs below.
-		withAccessLogging := middleware.CombinedLoggingMiddleware(s.logger)(next)
+		withLogging := middleware.EnhancedLoggingMiddleware(s.logger)(next)
+		withAccessLogging := middleware.AccessLoggingMiddleware(s.logger)(withLogging)
 
 		if s.securityAdapters != nil {
 			// Delegate to the concrete adapter chain. It sets the correct status codes
@@ -78,7 +80,9 @@ func (s *SecurityAdapters) CreateChainMiddleware() func(http.Handler) http.Handl
 func (s *SecurityAdapters) CreateRateLimitMiddleware() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		// Apply enhanced logging for non-proxy routes as well
-		return middleware.CombinedLoggingMiddleware(s.logger)(next)
+		withLogging := middleware.EnhancedLoggingMiddleware(s.logger)(next)
+		withAccessLogging := middleware.AccessLoggingMiddleware(s.logger)(withLogging)
+		return withAccessLogging
 	}
 }
 
@@ -112,6 +116,7 @@ type Application struct {
 	// closure so the handler layer does not need to import the balancer package.
 	stickyStatsFn func() *balancer.StickyStats
 	aliasResolver *registry.AliasResolver
+	slots         *slots.Table // slot-aware dispatch table for the status page
 	server        *http.Server
 	errCh         chan error
 	StartTime     time.Time
@@ -253,6 +258,12 @@ func (a *Application) GetProfileLookup() translator.ProfileLookup {
 // Called by HTTPService when sticky sessions are enabled.
 func (a *Application) SetStickyStatsFn(fn func() *balancer.StickyStats) {
 	a.stickyStatsFn = fn
+}
+
+// SetSlotTable wires the slot-aware dispatch table so the status page can report
+// slots and waiting calls. Called by HTTPService after construction.
+func (a *Application) SetSlotTable(t *slots.Table) {
+	a.slots = t
 }
 
 // SetSecurityAdapters wires the real security.Adapters into the handlers-layer

@@ -19,6 +19,7 @@ These profiles control:
 - `ollama.yaml` - Ollama local inference server (GGUF models with management layer)
 - `llamacpp.yaml` - llama.cpp lightweight C++ inference server (GGUF models, single model per instance)
 - `lmstudio.yaml` - LM Studio local inference server
+- `magnitude.yaml` - Magnitude local inference engine (OpenAI-compatible under `/inference/v1`, Anthropic under `/inference/anthropic`; endpoint URLs use `.../inference` with `preserve_path: true`)
 - `lemonade.yaml` - Lemonade SDK local LLM serving platform with AMD Ryzen AI support
 - `vllm.yaml` - vLLM high-performance inference server
 - `sglang.yaml` - SGLang high-performance inference server

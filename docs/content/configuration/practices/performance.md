@@ -364,7 +364,6 @@ proxy:
 discovery:
   model_discovery:
     enabled: true
-    interval: 15m              # Infrequent updates
     concurrent_workers: 10     # Parallel discovery
 
 logging:
