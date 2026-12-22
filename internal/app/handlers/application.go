@@ -197,9 +197,10 @@ func NewApplication(
 		logger.Info("Anthropic translator disabled via configuration")
 	}
 
-	// Create alias resolver for model name aliasing (nil if no aliases configured)
+	// Create alias resolver for model aliasing and in-memory family resolution.
+	// It is always created: families need no configuration.
 	aliasResolver := registry.NewAliasResolver(cfg.ModelAliases, logger)
-	if aliasResolver != nil {
+	if len(cfg.ModelAliases) > 0 {
 		logger.Info("Model aliases configured", "alias_count", len(cfg.ModelAliases))
 	}
 

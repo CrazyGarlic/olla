@@ -2,6 +2,9 @@ package registry
 
 import (
 	"context"
+	"regexp"
+	"sort"
+	"strings"
 
 	"github.com/thushan/olla/internal/core/domain"
 	"github.com/thushan/olla/internal/logger"
@@ -10,6 +13,11 @@ import (
 // AliasResolver resolves model aliases to actual model names and their endpoints.
 // It sits between the handler and the model registry to transparently expand aliases
 // into the concrete model names that backends recognise.
+//
+// Besides the configured aliases it resolves model families from the live registry:
+// a requested name that no endpoint serves exactly but that shares a family with
+// served models behaves like an alias over those models. Families are never stored;
+// they are derived from the registry on each request so they follow every rescan.
 type AliasResolver struct {
 	// aliases maps a virtual model name to a list of actual model names
 	aliases map[string][]string
@@ -17,16 +25,37 @@ type AliasResolver struct {
 }
 
 // NewAliasResolver creates a new AliasResolver from the configured alias map.
-// Returns nil if no aliases are configured, allowing callers to skip alias logic entirely.
+// It is never nil: family resolution needs it even when no aliases are configured.
 func NewAliasResolver(aliases map[string][]string, logger logger.StyledLogger) *AliasResolver {
-	if len(aliases) == 0 {
-		return nil
-	}
-
 	return &AliasResolver{
 		aliases: aliases,
 		logger:  logger,
 	}
+}
+
+// sizeToken matches a parameter-count token such as "35b", "8b" or "0.6b".
+var sizeToken = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?b$`)
+
+// FamilyOf returns the family of a model name. The name is lowercased, any
+// publisher prefix (everything up to the last "/") is dropped, and it is split on
+// "-" and "_". The family is the tokens up to and including the first size token,
+// joined with "-". A name with no size token is its own family.
+//
+// Callers that list family names apply the identical rule so both sides agree on
+// what a family is; change them together.
+func FamilyOf(modelName string) string {
+	name := strings.ToLower(modelName)
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
+	}
+
+	tokens := strings.FieldsFunc(name, func(r rune) bool { return r == '-' || r == '_' })
+	for i, tok := range tokens {
+		if sizeToken.MatchString(tok) {
+			return strings.Join(tokens[:i+1], "-")
+		}
+	}
+	return name
 }
 
 // IsAlias returns true if the given model name is a configured alias
@@ -59,7 +88,17 @@ func (r *AliasResolver) ResolveEndpoints(
 	if len(actualModels) == 0 {
 		return nil, nil
 	}
+	return r.resolveModels(ctx, aliasName, actualModels, registry), nil
+}
 
+// resolveModels maps each endpoint serving any of actualModels to the first of
+// them (in list order) that it serves.
+func (r *AliasResolver) resolveModels(
+	ctx context.Context,
+	aliasName string,
+	actualModels []string,
+	registry domain.ModelRegistry,
+) map[string]string {
 	// endpointToModel maps endpoint URL → actual model name for that endpoint
 	endpointToModel := make(map[string]string)
 
@@ -89,5 +128,69 @@ func (r *AliasResolver) ResolveEndpoints(
 			"endpoint_count", len(endpointToModel))
 	}
 
-	return endpointToModel, nil
+	return endpointToModel
+}
+
+// FamilyModels returns the registry model names in the same family as modelName,
+// sorted ascending, or nil when modelName is a configured alias, is served exactly
+// by some endpoint, or has no family members. Names come from the registry as the
+// backends report them, so they are the names GetEndpointsForModel accepts and the
+// ones to write into the request body.
+func (r *AliasResolver) FamilyModels(ctx context.Context, modelName string, registry domain.ModelRegistry) []string {
+	if modelName == "" || r.IsAlias(modelName) {
+		return nil
+	}
+
+	// An exactly served name keeps the standard single-model path, so a client that
+	// pins a build never gets another one.
+	if exact, err := registry.GetEndpointsForModel(ctx, modelName); err == nil && len(exact) > 0 {
+		return nil
+	}
+
+	all, err := registry.GetAllModels(ctx)
+	if err != nil {
+		r.logger.Debug("Failed to list models for family resolution",
+			"model", modelName,
+			"error", err)
+		return nil
+	}
+
+	family := FamilyOf(modelName)
+	seen := make(map[string]struct{})
+	var members []string
+	for _, models := range all {
+		for _, m := range models {
+			if m == nil || m.Name == "" {
+				continue
+			}
+			if _, dup := seen[m.Name]; dup {
+				continue
+			}
+			if FamilyOf(m.Name) != family {
+				continue
+			}
+			seen[m.Name] = struct{}{}
+			members = append(members, m.Name)
+		}
+	}
+
+	// Sorted so an endpoint serving several builds always gets the same one,
+	// which keeps a chat on one build rather than flipping between them.
+	sort.Strings(members)
+	return members
+}
+
+// ResolveFamilyEndpoints resolves a family name like an alias whose actual models
+// are the family's members. It returns nil when modelName is not a family request
+// (see FamilyModels).
+func (r *AliasResolver) ResolveFamilyEndpoints(
+	ctx context.Context,
+	modelName string,
+	registry domain.ModelRegistry,
+) (map[string]string, error) {
+	members := r.FamilyModels(ctx, modelName, registry)
+	if len(members) == 0 {
+		return nil, nil
+	}
+	return r.resolveModels(ctx, modelName, members, registry), nil
 }

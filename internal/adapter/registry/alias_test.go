@@ -7,15 +7,13 @@ import (
 	"github.com/thushan/olla/internal/core/domain"
 )
 
-func TestNewAliasResolver_NilWhenEmpty(t *testing.T) {
-	resolver := NewAliasResolver(nil, createTestLogger())
-	if resolver != nil {
-		t.Error("expected nil resolver for nil aliases")
+func TestNewAliasResolver_AlwaysCreated(t *testing.T) {
+	// families need the resolver even when no aliases are configured
+	if NewAliasResolver(nil, createTestLogger()) == nil {
+		t.Error("expected non-nil resolver for nil aliases")
 	}
-
-	resolver = NewAliasResolver(map[string][]string{}, createTestLogger())
-	if resolver != nil {
-		t.Error("expected nil resolver for empty aliases")
+	if NewAliasResolver(map[string][]string{}, createTestLogger()) == nil {
+		t.Error("expected non-nil resolver for empty aliases")
 	}
 }
 

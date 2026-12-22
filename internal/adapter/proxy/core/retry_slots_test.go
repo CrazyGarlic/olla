@@ -302,3 +302,91 @@ func TestT7_SlotHeldUntilStreamEnds(t *testing.T) {
 	require.Eventually(t, func() bool { return sumInUse(table.Snapshot()) == 0 },
 		3*time.Second, 5*time.Millisecond, "the slot must free once the stream ends")
 }
+
+// stickyTestSelector mimics the sticky wrapper for the retry tests: it exposes
+// PinnedEndpoint for a fixed pin and otherwise selects the first candidate.
+type stickyTestSelector struct {
+	slotTestSelector
+	pinURL string
+}
+
+func (s *stickyTestSelector) PinnedEndpoint(_ context.Context, endpoints []*domain.Endpoint) *domain.Endpoint {
+	for _, e := range endpoints {
+		if e.URLString == s.pinURL {
+			return e
+		}
+	}
+	return nil
+}
+
+// A pinned box at its slot limit is waited for, not swapped for a free box; once
+// it frees, the call runs there. Without a pin among the candidates the call goes
+// to whichever box is free.
+func TestRetryWaitsForPinnedBoxInsteadOfMoving(t *testing.T) {
+	aHold := make(chan struct{})
+	a := fakelmstudio.New(t, fakelmstudio.Config{Name: "box-a", Models: []string{"m"}, Slots: map[string]int{"m": 1}, HoldChat: aHold})
+	b := fakelmstudio.New(t, fakelmstudio.Config{Name: "box-b", Models: []string{"m"}, Slots: map[string]int{"m": 1}})
+	endpoints := []*domain.Endpoint{testEndpoint(t, "box-a", a.URL()), testEndpoint(t, "box-b", b.URL())}
+
+	table := slots.New()
+	table.SetBox(a.URL(), map[string]int{"m": 1})
+	table.SetBox(b.URL(), map[string]int{"m": 1})
+	h := NewRetryHandler(&testDiscoveryService{}, quietLogger())
+	h.SetSlotTable(table)
+	sel := &stickyTestSelector{pinURL: a.URL()}
+
+	d0, _ := runOnce(t, context.Background(), h, sel, endpoints, "m", "")
+	require.Eventually(t, func() bool { return a.ChatRequestCount() == 1 },
+		3*time.Second, 5*time.Millisecond, "first call did not take the pinned box")
+
+	d1, _ := runOnce(t, context.Background(), h, sel, endpoints, "m", "")
+	require.Eventually(t, func() bool { return table.Snapshot().Waiting["m"] == 1 },
+		3*time.Second, 5*time.Millisecond, "second call should wait for the pinned box")
+	require.Zero(t, b.ChatRequestCount(), "the call must not move to the free box")
+
+	close(aHold)
+	for _, d := range []<-chan string{d0, d1} {
+		select {
+		case got := <-d:
+			require.Equal(t, "box-a", got)
+		case <-time.After(3 * time.Second):
+			t.Fatal("a call to the pinned box never finished")
+		}
+	}
+	require.Equal(t, 2, a.ChatRequestCount())
+	require.Zero(t, b.ChatRequestCount())
+
+	// no pin among the candidates: any free box
+	sel.pinURL = ""
+	d2, _ := runOnce(t, context.Background(), h, sel, endpoints, "m", "")
+	select {
+	case got := <-d2:
+		require.NotEmpty(t, got)
+	case <-time.After(3 * time.Second):
+		t.Fatal("an unpinned call was not served")
+	}
+}
+
+// A connection failure on the pinned box drops it from the candidates, so the
+// retry has no pin and lands on the other box.
+func TestRetryPinnedBoxConnectionFailureMovesToOtherBox(t *testing.T) {
+	a := fakelmstudio.New(t, fakelmstudio.Config{Name: "box-a", Models: []string{"m"}})
+	b := fakelmstudio.New(t, fakelmstudio.Config{Name: "box-b", Models: []string{"m"}})
+	endpoints := []*domain.Endpoint{testEndpoint(t, "box-a", a.URL()), testEndpoint(t, "box-b", b.URL())}
+
+	table := slots.New()
+	table.SetBox(a.URL(), map[string]int{"m": 1})
+	table.SetBox(b.URL(), map[string]int{"m": 1})
+	h := NewRetryHandler(&testDiscoveryService{}, quietLogger())
+	h.SetSlotTable(table)
+	sel := &stickyTestSelector{pinURL: a.URL()}
+
+	done, _ := runOnce(t, context.Background(), h, sel, endpoints, "m", a.URL())
+	select {
+	case got := <-done:
+		require.Equal(t, "box-b", got)
+	case <-time.After(3 * time.Second):
+		t.Fatal("request not served after the pinned box failed")
+	}
+	require.Zero(t, sumInUse(table.Snapshot()))
+}

@@ -500,6 +500,15 @@ func (a *Application) filterEndpointsByProfile(endpoints []*domain.Endpoint, pro
 			return a.resolveAliasEndpoints(ctx, profile, profileFiltered, logger)
 		}
 
+		// a name no endpoint serves exactly may be a model family (several builds
+		// of one model across machines); those resolve like an alias built from the
+		// live registry. exactly served names fall through to standard routing.
+		if a.aliasResolver != nil {
+			if endpointToModel, _ := a.aliasResolver.ResolveFamilyEndpoints(ctx, profile.ModelName, a.modelRegistry); len(endpointToModel) > 0 {
+				return a.applyModelRewrite(profile, profileFiltered, endpointToModel, "family", logger)
+			}
+		}
+
 		// use new routing strategy method
 		routableEndpoints, decision, err := a.modelRegistry.GetRoutableEndpointsForModel(ctx, profile.ModelName, profileFiltered)
 
@@ -567,7 +576,17 @@ func (a *Application) resolveAliasEndpoints(ctx context.Context, profile *domain
 		return routableEndpoints
 	}
 
-	// filter candidates to only those that have one of the aliased models
+	return a.applyModelRewrite(profile, candidates, endpointToModel, "alias", logger)
+}
+
+// applyModelRewrite narrows candidates to endpoints that have a resolved model and
+// stores the endpoint → model map in the profile so the proxy rewrites the request
+// body per chosen endpoint. kind is "alias" or "family" and only labels the
+// decision and logs.
+func (a *Application) applyModelRewrite(profile *domain.RequestProfile, candidates []*domain.Endpoint, endpointToModel map[string]string, kind string, logger logger.StyledLogger) []*domain.Endpoint {
+	aliasName := profile.ModelName
+
+	// filter candidates to only those that have one of the resolved models
 	var aliasEndpoints []*domain.Endpoint
 	for _, endpoint := range candidates {
 		if _, ok := endpointToModel[endpoint.GetURLString()]; ok {
@@ -576,8 +595,8 @@ func (a *Application) resolveAliasEndpoints(ctx context.Context, profile *domain
 	}
 
 	if len(aliasEndpoints) == 0 {
-		logger.Warn("No healthy endpoints found for model alias",
-			"alias", aliasName,
+		logger.Warn("No healthy endpoints found for model "+kind,
+			kind, aliasName,
 			"resolved_endpoints", len(endpointToModel))
 		return []*domain.Endpoint{}
 	}
@@ -586,11 +605,11 @@ func (a *Application) resolveAliasEndpoints(ctx context.Context, profile *domain
 	profile.SetInspectionMeta(constants.ContextModelAliasMapKey, endpointToModel)
 
 	// set routing decision so downstream headers/metrics stay consistent
-	profile.RoutingDecision = ports.NewRoutingDecision("alias", ports.RoutingActionRouted,
-		fmt.Sprintf("alias %q resolved to %d endpoint(s)", aliasName, len(aliasEndpoints)))
+	profile.RoutingDecision = ports.NewRoutingDecision(kind, ports.RoutingActionRouted,
+		fmt.Sprintf("%s %q resolved to %d endpoint(s)", kind, aliasName, len(aliasEndpoints)))
 
-	logger.Info("Model alias resolved",
-		"alias", aliasName,
+	logger.Info("Model "+kind+" resolved",
+		kind, aliasName,
 		"matched_endpoints", len(aliasEndpoints),
 		"total_candidates", len(candidates))
 

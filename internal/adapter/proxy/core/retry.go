@@ -106,6 +106,22 @@ func slotKeys(ctx context.Context, model string, cands []*domain.Endpoint) map[s
 	return keys
 }
 
+// pinnedEndpointFinder is implemented by the sticky session wrapper. Kept as a
+// small local interface so core does not import the balancer package.
+type pinnedEndpointFinder interface {
+	PinnedEndpoint(ctx context.Context, endpoints []*domain.Endpoint) *domain.Endpoint
+}
+
+// pinnedCandidate returns the box this request's chat is pinned to, or nil when
+// the selector is not sticky or the chat has no usable pin among endpoints.
+func pinnedCandidate(ctx context.Context, selector domain.EndpointSelector, endpoints []*domain.Endpoint) *domain.Endpoint {
+	finder, ok := selector.(pinnedEndpointFinder)
+	if !ok {
+		return nil
+	}
+	return finder.PinnedEndpoint(ctx, endpoints)
+}
+
 // ExecuteWithRetry attempts request delivery with automatic failover on connection errors.
 // For non-idempotent methods (POST, PATCH, DELETE), retry is suppressed once the
 // response has started. Resending to a different endpoint risks duplicate content
@@ -156,8 +172,17 @@ func (h *RetryHandler) ExecuteWithRetry(
 			}
 		} else {
 			waitStart := time.Now()
-			grant, acquireErr := h.slots.Acquire(ctx, availableEndpoints,
-				slotKeys(ctx, stats.Model, availableEndpoints),
+			// A chat pinned to a box waits for that box rather than moving to a free
+			// one: re-reading a long history elsewhere costs far more than waiting for
+			// one running reply to finish. With no pin (first message, or the pinned
+			// box just failed and was dropped from availableEndpoints) every box is a
+			// candidate and the sticky wrapper pins whichever the balancer picks.
+			candidates := availableEndpoints
+			if pinned := pinnedCandidate(ctx, selector, availableEndpoints); pinned != nil {
+				candidates = []*domain.Endpoint{pinned}
+			}
+			grant, acquireErr := h.slots.Acquire(ctx, candidates,
+				slotKeys(ctx, stats.Model, candidates),
 				func(free []*domain.Endpoint) (*domain.Endpoint, error) { return selector.Select(ctx, free) })
 			stats.SlotWaitMs += time.Since(waitStart).Milliseconds()
 			if acquireErr != nil {

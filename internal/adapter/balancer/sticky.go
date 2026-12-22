@@ -141,6 +141,37 @@ func (s *StickySessionWrapper) Select(ctx context.Context, endpoints []*domain.E
 	return chosen, nil
 }
 
+// PinnedEndpoint returns the endpoint this chat is pinned to when the request
+// carries a sticky key, the store holds a pin for it, and that endpoint is in
+// endpoints and routable. It returns nil otherwise (no key, no pin, pin gone or
+// unhealthy), which tells the caller to fall back to choosing among all boxes.
+//
+// Slot-aware dispatch uses it to wait for a busy pinned box instead of letting
+// the balancer move the chat to a free one, which would throw away the chat's
+// prompt cache. It is read-only apart from the sliding TTL touch, so it never
+// repins; Select still owns that. Note that the store's hit/miss counters are
+// bumped here as well as in Select, so they read slightly high when slot-aware
+// dispatch is on.
+func (s *StickySessionWrapper) PinnedEndpoint(ctx context.Context, endpoints []*domain.Endpoint) *domain.Endpoint {
+	key, _ := ctx.Value(constants.ContextStickyKeyKey).(string)
+	if key == "" {
+		return nil
+	}
+
+	item := s.store.Get(key)
+	if item == nil {
+		return nil
+	}
+
+	pinnedURL := item.Value()
+	for _, ep := range endpoints {
+		if ep.Status.IsRoutable() && ep.URLString == pinnedURL {
+			return ep
+		}
+	}
+	return nil
+}
+
 // PurgeDeadEndpoints removes session entries that point to backends no longer
 // present in the provided routable set. Callers can invoke this periodically
 // (e.g. on health-check updates) to reclaim store capacity proactively.

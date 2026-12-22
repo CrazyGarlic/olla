@@ -564,3 +564,38 @@ func TestNewStickySessionWrapper_ZeroTTL_NoPanic(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "miss", out.Result, "wrapper with zero TTL must still route requests")
 }
+
+func TestStickySessionWrapper_PinnedEndpoint(t *testing.T) {
+	t.Parallel()
+
+	w := makeWrapper(t, defaultStickyConfig())
+	a := makeEndpoint("a", "http://192.168.1.10:1234")
+	b := makeEndpoint("b", "http://192.168.1.11:1234")
+	both := []*domain.Endpoint{a, b}
+
+	// no key in the context: nothing to look up
+	assert.Nil(t, w.PinnedEndpoint(context.Background(), both))
+
+	// key but no pin yet: nil, and PinnedEndpoint must not create one
+	ctx, _ := injectKey(context.Background(), "chat-1:m", "session_header")
+	assert.Nil(t, w.PinnedEndpoint(ctx, both))
+	assert.Equal(t, 0, w.Stats().ActiveSessions)
+
+	// after Select pins a box, PinnedEndpoint returns that box
+	chosen, err := w.Select(ctx, both)
+	require.NoError(t, err)
+	assert.Same(t, chosen, w.PinnedEndpoint(ctx, both))
+
+	// the pin is ignored when its box is not among the candidates
+	var rest []*domain.Endpoint
+	for _, ep := range both {
+		if ep != chosen {
+			rest = append(rest, ep)
+		}
+	}
+	assert.Nil(t, w.PinnedEndpoint(ctx, rest))
+
+	// ... or when it is no longer routable
+	chosen.Status = domain.StatusUnhealthy
+	assert.Nil(t, w.PinnedEndpoint(ctx, both))
+}
