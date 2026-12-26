@@ -44,6 +44,7 @@ type HTTPService struct {
 	discoverySvc     *DiscoveryService
 	securitySvc      *SecurityService
 	slots            *slots.Table // slot-aware dispatch table for the status page
+	cooldowns        ports.CooldownStore
 }
 
 // NewHTTPService creates a new HTTP service
@@ -137,6 +138,11 @@ func (s *HTTPService) Start(ctx context.Context) error {
 	// Wire the slot table so the status page can report slots and waiting calls.
 	if s.slots != nil {
 		s.application.SetSlotTable(s.slots)
+	}
+
+	// Wire the cooldown marks so the cooldown routes and the routing filters can read them.
+	if s.cooldowns != nil {
+		s.application.SetCooldownStore(s.cooldowns)
 	}
 
 	// Wire sticky session stats if enabled - proxySvc holds the wrapper.
@@ -273,6 +279,12 @@ func (s *HTTPService) SetStatsService(statsService *StatsService) {
 // status handler's Application.
 func (s *HTTPService) SetSlotTable(t *slots.Table) {
 	s.slots = t
+}
+
+// SetCooldownStore wires the cooldown marks. Call it before Start so the field
+// is set before the application is built; Start() forwards it to the Application.
+func (s *HTTPService) SetCooldownStore(c ports.CooldownStore) {
+	s.cooldowns = c
 }
 
 // SetProxyService sets the proxy service dependency

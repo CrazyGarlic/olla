@@ -44,32 +44,34 @@ type boxCheck struct {
 
 // ModelDiscoveryService coordinates model discovery across all endpoints
 type ModelDiscoveryService struct {
+	// lastRefreshStart and lastRefresh are the latest on-demand pass; guarded
+	// by pass.
+	lastRefreshStart  time.Time
 	client            ModelDiscoveryClient
 	endpointRepo      domain.EndpointRepository
 	modelRegistry     domain.ModelRegistry
 	logger            logger.StyledLogger
 	modelFilter       ports.Filter
+	cooldowns         ports.CooldownStore // dropped marks follow each good scan; nil when unused
 	stopCh            chan struct{}
 	disabledEndpoints map[string]int                  // tracks consecutive failures
 	endpointFilters   map[string]*domain.FilterConfig // per-endpoint filter configs
-	config            DiscoveryConfig
-	slots             *slots.Table // slot-aware dispatch; nil when slots are off
-	slotWarned        sync.Map     // key -> true, warnings already emitted (once per box/name)
-	mu                sync.RWMutex
-	isRunning         atomic.Bool
+	slots             *slots.Table                    // slot-aware dispatch; nil when slots are off
 
 	// pass is held by every discovery pass (timer, on-demand, recovery) so
 	// passes never overlap and an older scan can't overwrite a newer one.
 	pass chan struct{}
-	// lastRefreshStart and lastRefresh are the latest on-demand pass; guarded
-	// by pass.
-	lastRefreshStart time.Time
-	lastRefresh      []EndpointRefresh
 
 	// checks is the background check schedule per box URL; guarded by checksMu.
-	checks   map[string]*boxCheck
-	waits    []time.Duration
-	checksMu sync.Mutex
+	checks      map[string]*boxCheck
+	slotWarned  sync.Map // key -> true, warnings already emitted (once per box/name)
+	lastRefresh []EndpointRefresh
+
+	waits     []time.Duration
+	config    DiscoveryConfig
+	mu        sync.RWMutex
+	checksMu  sync.Mutex
+	isRunning atomic.Bool
 }
 
 // EndpointRefresh is the result of rescanning one box on demand.
@@ -120,6 +122,12 @@ func (s *ModelDiscoveryService) unlockPass() { <-s.pass }
 // DiscoverAll so the field is set before any discovery goroutine reads it.
 func (s *ModelDiscoveryService) SetSlotTable(t *slots.Table) {
 	s.slots = t
+}
+
+// SetCooldownStore wires the cooldown marks so a successful scan can drop the
+// marks of models a box no longer lists. Call it before the first DiscoverAll.
+func (s *ModelDiscoveryService) SetCooldownStore(c ports.CooldownStore) {
+	s.cooldowns = c
 }
 
 // refreshLMStudioSlots reads /api/v1/models for an LM Studio box, updates the
@@ -481,6 +489,10 @@ func (s *ModelDiscoveryService) rescanEndpoint(ctx context.Context, endpoint *do
 
 	s.logger.InfoWithEndpoint(" ", endpoint.Name, "models", len(filteredModels))
 
+	// A good scan is the only proof a model left the box: a failed scan returned
+	// above, so it never reaches here and a cooldown mark survives it.
+	s.dropGoneCooldowns(endpoint, filteredModels)
+
 	// Slot-aware dispatch: learn how many requests this box can run at once.
 	// Only LM Studio boxes expose loaded_instances; never fail discovery for it.
 	var loaded map[string]int
@@ -492,6 +504,23 @@ func (s *ModelDiscoveryService) rescanEndpoint(ctx context.Context, endpoint *do
 	}
 
 	return factsErr, nil
+}
+
+// dropGoneCooldowns clears the box's cooldown marks for models its new list no
+// longer has. A model still listed but not loaded keeps its mark.
+func (s *ModelDiscoveryService) dropGoneCooldowns(endpoint *domain.Endpoint, listed []*domain.ModelInfo) {
+	if s.cooldowns == nil {
+		return
+	}
+	names := make([]string, 0, len(listed))
+	for _, m := range listed {
+		if m != nil {
+			names = append(names, m.Name)
+		}
+	}
+	if n := s.cooldowns.RetainModels(endpoint.URLString, names); n > 0 {
+		s.logger.InfoWithEndpoint("Cooldown cleared, model no longer listed", endpoint.Name, "cleared", n)
+	}
 }
 
 func (s *ModelDiscoveryService) discoverConcurrently(ctx context.Context, endpoints []*domain.Endpoint) error {

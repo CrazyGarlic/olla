@@ -74,7 +74,7 @@ func TestAliasResolver_ResolveEndpoints(t *testing.T) {
 	_ = reg.RegisterModel(ctx, "http://ollama:11434", &domain.ModelInfo{Name: "gpt-oss:120b"})
 	_ = reg.RegisterModel(ctx, "http://lmstudio:1234", &domain.ModelInfo{Name: "gpt-oss-120b-MLX"})
 
-	endpointToModel, err := resolver.ResolveEndpoints(ctx, "gpt-oss-120b", reg)
+	endpointToModel, err := resolver.ResolveEndpoints(ctx, "gpt-oss-120b", reg, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestAliasResolver_ResolveEndpoints_NoMatches(t *testing.T) {
 
 	reg := NewMemoryModelRegistry(createTestLogger())
 
-	endpointToModel, err := resolver.ResolveEndpoints(ctx, "gpt-oss-120b", reg)
+	endpointToModel, err := resolver.ResolveEndpoints(ctx, "gpt-oss-120b", reg, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -123,7 +123,7 @@ func TestAliasResolver_ResolveEndpoints_SameEndpointMultipleModels(t *testing.T)
 	_ = reg.RegisterModel(ctx, "http://endpoint:1234", &domain.ModelInfo{Name: "gpt-oss:120b"})
 	_ = reg.RegisterModel(ctx, "http://endpoint:1234", &domain.ModelInfo{Name: "gpt-oss-120b"})
 
-	endpointToModel, err := resolver.ResolveEndpoints(ctx, "gpt-oss-120b", reg)
+	endpointToModel, err := resolver.ResolveEndpoints(ctx, "gpt-oss-120b", reg, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -153,7 +153,7 @@ func TestAliasResolver_AliasNameSameAsActualModel(t *testing.T) {
 	// lmstudio endpoint has the model as gpt-oss-120b (same as alias name)
 	_ = reg.RegisterModel(ctx, "http://lmstudio:1234", &domain.ModelInfo{Name: "gpt-oss-120b"})
 
-	endpointToModel, err := resolver.ResolveEndpoints(ctx, "gpt-oss-120b", reg)
+	endpointToModel, err := resolver.ResolveEndpoints(ctx, "gpt-oss-120b", reg, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -170,5 +170,29 @@ func TestAliasResolver_AliasNameSameAsActualModel(t *testing.T) {
 	// lmstudio should get gpt-oss-120b (its native model name)
 	if model := endpointToModel["http://lmstudio:1234"]; model != "gpt-oss-120b" {
 		t.Errorf("expected lmstudio to get gpt-oss-120b, got %q", model)
+	}
+}
+
+func TestAliasResolver_ResolveEndpoints_SkipsCoolingPair(t *testing.T) {
+	aliases := map[string][]string{
+		"gpt-oss-120b": {"gpt-oss:120b", "gpt-oss-120b-MLX"},
+	}
+	resolver := NewAliasResolver(aliases, createTestLogger())
+	ctx := context.Background()
+
+	reg := NewMemoryModelRegistry(createTestLogger())
+	_ = reg.RegisterModels(ctx, "http://ollama:11434", []*domain.ModelInfo{{Name: "gpt-oss:120b"}, {Name: "gpt-oss-120b-MLX"}})
+	_ = reg.RegisterModel(ctx, "http://lmstudio:1234", &domain.ModelInfo{Name: "gpt-oss:120b"})
+	skip := func(url, model string) bool { return url == "http://ollama:11434" && model == "gpt-oss:120b" }
+
+	got, err := resolver.ResolveEndpoints(ctx, "gpt-oss-120b", reg, skip)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got["http://ollama:11434"] != "gpt-oss-120b-MLX" {
+		t.Errorf("ollama should fall through to its next model, got %q", got["http://ollama:11434"])
+	}
+	if got["http://lmstudio:1234"] != "gpt-oss:120b" {
+		t.Errorf("lmstudio is not cooling and keeps its model, got %q", got["http://lmstudio:1234"])
 	}
 }

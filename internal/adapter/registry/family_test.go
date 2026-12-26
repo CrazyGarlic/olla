@@ -79,7 +79,7 @@ func TestResolveFamilyEndpoints_RewritesPerEndpoint(t *testing.T) {
 	}))
 	r := NewAliasResolver(nil, createTestLogger())
 
-	got, err := r.ResolveFamilyEndpoints(ctx, "qwen4-35b", reg)
+	got, err := r.ResolveFamilyEndpoints(ctx, "qwen4-35b", reg, nil)
 	require.NoError(t, err)
 	assert.Equal(t, map[string]string{
 		"http://192.168.1.10:1234": "Qwen4-35B-Unbound",
@@ -88,7 +88,7 @@ func TestResolveFamilyEndpoints_RewritesPerEndpoint(t *testing.T) {
 	}, got)
 
 	// not a family request: nil map
-	got, err = r.ResolveFamilyEndpoints(ctx, "mistral-7b", reg)
+	got, err = r.ResolveFamilyEndpoints(ctx, "mistral-7b", reg, nil)
 	require.NoError(t, err)
 	assert.Nil(t, got)
 }
@@ -99,6 +99,38 @@ func TestResolveFamilyEndpoints_FollowsRescan(t *testing.T) {
 	r := NewAliasResolver(nil, createTestLogger())
 
 	require.NoError(t, reg.RemoveEndpoint(ctx, "http://192.168.1.11:1234"))
-	got, _ := r.ResolveFamilyEndpoints(ctx, "qwen4-35b", reg)
+	got, _ := r.ResolveFamilyEndpoints(ctx, "qwen4-35b", reg, nil)
 	assert.Equal(t, map[string]string{"http://192.168.1.10:1234": "Qwen4-35B-Unbound"}, got)
+}
+
+func TestResolveFamilyEndpoints_SkipFallsThroughToNextBuild(t *testing.T) {
+	ctx := context.Background()
+	reg := familyTestRegistry(t)
+	// 192.168.1.13 holds both builds; the first by sorted name is cooling there
+	require.NoError(t, reg.RegisterModels(ctx, "http://192.168.1.13:1234", []*domain.ModelInfo{
+		{Name: "qwen4-35b-a3b-unbound"}, {Name: "Qwen4-35B-Unbound"},
+	}))
+	r := NewAliasResolver(nil, createTestLogger())
+	skip := func(url, model string) bool {
+		return url == "http://192.168.1.13:1234" && model == "Qwen4-35B-Unbound"
+	}
+
+	got, err := r.ResolveFamilyEndpoints(ctx, "qwen4-35b", reg, skip)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{
+		"http://192.168.1.10:1234": "Qwen4-35B-Unbound",
+		"http://192.168.1.11:1234": "qwen4-35b-a3b-unbound",
+		"http://192.168.1.13:1234": "qwen4-35b-a3b-unbound",
+	}, got, "the box with a cooling build maps to its other build")
+}
+
+func TestResolveFamilyEndpoints_SkipDropsBoxWithOnlyThatBuild(t *testing.T) {
+	ctx := context.Background()
+	reg := familyTestRegistry(t)
+	r := NewAliasResolver(nil, createTestLogger())
+	skip := func(url, _ string) bool { return url == "http://192.168.1.10:1234" }
+
+	got, err := r.ResolveFamilyEndpoints(ctx, "qwen4-35b", reg, skip)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"http://192.168.1.11:1234": "qwen4-35b-a3b-unbound"}, got)
 }

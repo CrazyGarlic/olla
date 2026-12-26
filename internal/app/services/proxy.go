@@ -30,7 +30,8 @@ const (
 type ProxyServiceWrapper struct {
 	config       *config.ProxyConfig
 	proxyService ports.ProxyService
-	slots        *slots.Table // slot-aware dispatch table; forwarded to the proxy engine in Start()
+	slots        *slots.Table        // slot-aware dispatch table; forwarded to the proxy engine in Start()
+	cooldowns    ports.CooldownStore // cleared for a box the proxy marks offline; nil when unused
 	loadBalancer domain.EndpointSelector
 	// stickyWrapper is non-nil when sticky sessions are enabled; held separately
 	// so Stop() can shut down its background goroutine.
@@ -102,7 +103,7 @@ func (s *ProxyServiceWrapper) Start(ctx context.Context) error {
 	proxyConfig := s.createProxyConfiguration()
 
 	// Create a discovery service adapter
-	s.discoveryService = &endpointRepositoryAdapter{repo: s.endpointRepo}
+	s.discoveryService = &endpointRepositoryAdapter{repo: s.endpointRepo, cooldowns: s.cooldowns}
 
 	// Create metrics extractor with profile factory
 	s.logger.Info("Creating metrics extractor...")
@@ -258,7 +259,8 @@ func (s *ProxyServiceWrapper) PurgeDeadEndpoints(routable []*domain.Endpoint) {
 // endpointRepositoryAdapter provides interface adaptation between the domain repository
 // and the discovery service interface expected by the proxy layer.
 type endpointRepositoryAdapter struct {
-	repo domain.EndpointRepository
+	repo      domain.EndpointRepository
+	cooldowns ports.CooldownStore // nil when cooldown is not wired
 }
 
 func (a *endpointRepositoryAdapter) GetEndpoints(ctx context.Context) ([]*domain.Endpoint, error) {
@@ -275,7 +277,12 @@ func (a *endpointRepositoryAdapter) RefreshEndpoints(ctx context.Context) error 
 }
 
 func (a *endpointRepositoryAdapter) UpdateEndpointStatus(ctx context.Context, endpoint *domain.Endpoint) error {
-	// Update endpoint status in repository
+	// The retry handler marks a box offline here on a connection error, straight to
+	// the repository, so the health checker later sees offline to offline and never
+	// fires its unhealthy callback. Clear the box's cooldown marks on this path too.
+	if a.cooldowns != nil && endpoint != nil && !endpoint.Status.IsRoutable() {
+		a.cooldowns.ClearEndpoint(endpoint.GetURLString())
+	}
 	return a.repo.UpdateEndpoint(ctx, endpoint)
 }
 
@@ -294,6 +301,12 @@ func (s *ProxyServiceWrapper) assignSlotTable() {
 	if ss, ok := s.proxyService.(slotSetter); ok {
 		ss.SetSlotTable(s.slots)
 	}
+}
+
+// SetCooldownStore wires the cooldown marks. Call it before Start so the proxy's
+// status writer holds it when it is created.
+func (s *ProxyServiceWrapper) SetCooldownStore(c ports.CooldownStore) {
+	s.cooldowns = c
 }
 
 // SetSlotTable wires the slot-aware dispatch table. Call it before Start so the

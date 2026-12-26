@@ -116,7 +116,8 @@ type Application struct {
 	// closure so the handler layer does not need to import the balancer package.
 	stickyStatsFn func() *balancer.StickyStats
 	aliasResolver *registry.AliasResolver
-	slots         *slots.Table // slot-aware dispatch table for the status page
+	slots         *slots.Table        // slot-aware dispatch table for the status page
+	cooldowns     ports.CooldownStore // operator cooldown marks; nil in tests that do not use them
 	server        *http.Server
 	errCh         chan error
 	StartTime     time.Time
@@ -274,6 +275,12 @@ func (a *Application) SetSecurityAdapters(adapters *security.Adapters) {
 	if a.securityAdapters != nil {
 		a.securityAdapters.securityAdapters = adapters
 	}
+}
+
+// SetCooldownStore wires the cooldown marks that the cooldown route, the endpoint
+// filter and the model listings read. Called by HTTPService after construction.
+func (a *Application) SetCooldownStore(c ports.CooldownStore) {
+	a.cooldowns = c
 }
 
 func (a *Application) RegisterRoutes() {

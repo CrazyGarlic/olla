@@ -450,6 +450,14 @@ func (a *Application) stripRoutePrefix(ctx context.Context, path string) string 
 // starts broad (platform compatibility), then capabilities (vision, embeddings),
 // finally specific model availability. each stage falls back gracefully.
 func (a *Application) filterEndpointsByProfile(endpoints []*domain.Endpoint, profile *domain.RequestProfile, logger logger.StyledLogger) []*domain.Endpoint {
+	// every return path of the inner function, including the fall-back-to-all
+	// ones, passes through the cooldown pass, so a cooling node is never offered
+	return a.dropCoolingEndpoints(context.Background(), a.selectEndpointsByProfile(endpoints, profile, logger), profile)
+}
+
+// selectEndpointsByProfile is the filtering pipeline itself; filterEndpointsByProfile
+// wraps it so cooldown applies on all its return paths.
+func (a *Application) selectEndpointsByProfile(endpoints []*domain.Endpoint, profile *domain.RequestProfile, logger logger.StyledLogger) []*domain.Endpoint {
 	var profileFiltered []*domain.Endpoint
 
 	// stage 1: platform compatibility (ollama can't handle openai requests etc)
@@ -504,7 +512,7 @@ func (a *Application) filterEndpointsByProfile(endpoints []*domain.Endpoint, pro
 		// of one model across machines); those resolve like an alias built from the
 		// live registry. exactly served names fall through to standard routing.
 		if a.aliasResolver != nil {
-			if endpointToModel, _ := a.aliasResolver.ResolveFamilyEndpoints(ctx, profile.ModelName, a.modelRegistry); len(endpointToModel) > 0 {
+			if endpointToModel, _ := a.aliasResolver.ResolveFamilyEndpoints(ctx, profile.ModelName, a.modelRegistry, a.cooldownSkip(ctx)); len(endpointToModel) > 0 {
 				return a.applyModelRewrite(profile, profileFiltered, endpointToModel, "family", logger)
 			}
 		}
@@ -556,12 +564,22 @@ func (a *Application) resolveAliasEndpoints(ctx context.Context, profile *domain
 	aliasName := profile.ModelName
 
 	// resolve the alias to find endpoint → actual model name mapping
-	endpointToModel, err := a.aliasResolver.ResolveEndpoints(ctx, aliasName, a.modelRegistry)
+	endpointToModel, err := a.aliasResolver.ResolveEndpoints(ctx, aliasName, a.modelRegistry, a.cooldownSkip(ctx))
 	if err != nil || len(endpointToModel) == 0 {
 		logFields := []any{"alias", aliasName}
 		if err != nil {
 			logFields = append(logFields, "error", err)
 		}
+		// Builds exist but every one is cooling: answer like a model no box has,
+		// rather than falling back to every candidate with the alias name as the model.
+		if err == nil && a.cooldownSkip(ctx) != nil {
+			if all, _ := a.aliasResolver.ResolveEndpoints(ctx, aliasName, a.modelRegistry, nil); len(all) > 0 {
+				logger.Warn("Every build of the model alias is cooling", logFields...)
+				profile.RoutingDecision = ports.NewRoutingDecision("cooldown", ports.RoutingActionRejected, constants.RoutingReasonModelNotFound)
+				return []*domain.Endpoint{}
+			}
+		}
+
 		logger.Warn("Model alias resolved to no endpoints, falling back to standard routing",
 			logFields...)
 

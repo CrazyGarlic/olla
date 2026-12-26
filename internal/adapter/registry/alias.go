@@ -70,6 +70,11 @@ func (r *AliasResolver) GetActualModels(aliasName string) []string {
 	return r.aliases[aliasName]
 }
 
+// SkipFunc reports whether a (box, model) pair must not be offered when an alias
+// or family is resolved, for example because the operator has put that model on
+// cooldown for that box. A nil SkipFunc skips nothing.
+type SkipFunc func(endpointURL, modelName string) bool
+
 // EndpointModelMapping maps an endpoint URL to the actual model name it should receive
 type EndpointModelMapping struct {
 	EndpointURL string
@@ -79,25 +84,28 @@ type EndpointModelMapping struct {
 // ResolveEndpoints queries the registry for all endpoints that serve any of the aliased
 // model names. It returns the combined endpoint list and a mapping from endpoint URL to
 // the actual model name that endpoint knows, so the proxy can rewrite the request body.
+// Pairs that skip reports are left out, so a box maps to its next model instead.
 func (r *AliasResolver) ResolveEndpoints(
 	ctx context.Context,
 	aliasName string,
 	registry domain.ModelRegistry,
+	skip SkipFunc,
 ) (map[string]string, error) {
 	actualModels := r.aliases[aliasName]
 	if len(actualModels) == 0 {
 		return nil, nil
 	}
-	return r.resolveModels(ctx, aliasName, actualModels, registry), nil
+	return r.resolveModels(ctx, aliasName, actualModels, registry, skip), nil
 }
 
 // resolveModels maps each endpoint serving any of actualModels to the first of
-// them (in list order) that it serves.
+// them (in list order) that it serves and that skip does not rule out.
 func (r *AliasResolver) resolveModels(
 	ctx context.Context,
 	aliasName string,
 	actualModels []string,
 	registry domain.ModelRegistry,
+	skip SkipFunc,
 ) map[string]string {
 	// endpointToModel maps endpoint URL → actual model name for that endpoint
 	endpointToModel := make(map[string]string)
@@ -113,6 +121,11 @@ func (r *AliasResolver) resolveModels(
 		}
 
 		for _, endpointURL := range endpoints {
+			// A skipped pair falls through to the box's next model in the list
+			if skip != nil && skip(endpointURL, modelName) {
+				continue
+			}
+
 			// First model found for an endpoint wins - this ensures deterministic
 			// behaviour when multiple aliased names resolve to the same endpoint
 			if _, exists := endpointToModel[endpointURL]; !exists {
@@ -182,15 +195,16 @@ func (r *AliasResolver) FamilyModels(ctx context.Context, modelName string, regi
 
 // ResolveFamilyEndpoints resolves a family name like an alias whose actual models
 // are the family's members. It returns nil when modelName is not a family request
-// (see FamilyModels).
+// (see FamilyModels). Pairs that skip reports are left out, as in ResolveEndpoints.
 func (r *AliasResolver) ResolveFamilyEndpoints(
 	ctx context.Context,
 	modelName string,
 	registry domain.ModelRegistry,
+	skip SkipFunc,
 ) (map[string]string, error) {
 	members := r.FamilyModels(ctx, modelName, registry)
 	if len(members) == 0 {
 		return nil, nil
 	}
-	return r.resolveModels(ctx, modelName, members, registry), nil
+	return r.resolveModels(ctx, modelName, members, registry, skip), nil
 }

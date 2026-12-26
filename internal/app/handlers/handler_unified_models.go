@@ -184,6 +184,7 @@ func (a *Application) parseUnifiedModelsQuery(qry url.Values) (ports.ModelFilter
 }
 
 // filterModelsByHealth filters models to only include those from healthy endpoints
+// that are not cooling the model
 func (a *Application) filterModelsByHealth(ctx context.Context, models []*domain.UnifiedModel) ([]*domain.UnifiedModel, error) {
 	// Get healthy endpoints
 	healthyEndpoints, err := a.repository.GetHealthy(ctx)
@@ -202,7 +203,9 @@ func (a *Application) filterModelsByHealth(ctx context.Context, models []*domain
 	for _, model := range models {
 		hasHealthyEndpoint := false
 		for _, source := range model.SourceEndpoints {
-			if healthyMap[source.EndpointURL] {
+			// a box that is cooling this model is not a place to send it, so it
+			// does not count; the model goes when no other healthy box has it
+			if healthyMap[source.EndpointURL] && !a.isCooling(source.EndpointURL, source.NativeName) {
 				hasHealthyEndpoint = true
 				break
 			}

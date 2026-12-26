@@ -150,7 +150,7 @@ func (c *HTTPModelDiscoveryClient) discoverWithProfile(ctx context.Context, endp
 		if endpoint.ModelURLString != "" {
 			// Only use override if it's not a common problematic path
 			// /models often returns HTML in Docker/OpenWebUI setups, not model data
-			if endpoint.ModelURLString != "/v1/models" && endpoint.ModelURLString != "/models" {
+			if endpoint.ModelURLString != defaultModelPath && endpoint.ModelURLString != "/models" {
 				discoveryURL = endpoint.ModelURLString
 			}
 			// If it's /models, use profile default (/v1/models) instead

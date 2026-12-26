@@ -30,7 +30,8 @@ type DiscoveryService struct {
 	statsService   *StatsService
 	logger         logger.StyledLogger
 	modelDiscovery *discovery.ModelDiscoveryService
-	slots          *slots.Table // slot-aware dispatch table; forwarded to modelDiscovery in Start()
+	slots          *slots.Table        // slot-aware dispatch table; forwarded to modelDiscovery in Start()
+	cooldowns      ports.CooldownStore // cooldown marks; forwarded to modelDiscovery in Start()
 	registry       domain.ModelRegistry
 	endpointRepo   domain.EndpointRepository
 	// purgeDeadFn, when set, is called with the current routable endpoint list
@@ -61,6 +62,44 @@ func NewDiscoveryService(
 // model discovery service.
 func (s *DiscoveryService) SetSlotTable(t *slots.Table) {
 	s.slots = t
+}
+
+// SetCooldownStore wires the cooldown marks. Call it before Start so the field
+// is set before the health callback and first scan read it; Start() forwards it
+// to the model discovery service.
+func (s *DiscoveryService) SetCooldownStore(c ports.CooldownStore) {
+	s.cooldowns = c
+}
+
+// onEndpointUnhealthy runs when the health checker sees a box go from routable to
+// not routable. It clears the box's cooldown marks, then purges sticky session
+// entries for it.
+func (s *DiscoveryService) onEndpointUnhealthy(ctx context.Context, ep *domain.Endpoint) {
+	s.clearCooldowns(ep)
+
+	fn := s.purgeDeadFn.Load()
+	if fn == nil {
+		return
+	}
+	routable, err := s.endpointRepo.GetRoutable(ctx)
+	if err != nil {
+		s.logger.Warn("Failed to fetch routable endpoints for sticky session purge", "error", err)
+		return
+	}
+	(*fn)(routable)
+}
+
+// clearCooldowns drops every cooldown mark on a box that went from routable to
+// not routable (the health checker fires the unhealthy callback only then). A box
+// that stopped serving a model has dropped out, so its marks have done their job;
+// a box that comes back starts clean.
+func (s *DiscoveryService) clearCooldowns(ep *domain.Endpoint) {
+	if s.cooldowns == nil || ep == nil {
+		return
+	}
+	if n := s.cooldowns.ClearEndpoint(ep.GetURLString()); n > 0 {
+		s.logger.Info("Cooldown cleared, endpoint went offline", "endpoint", ep.Name, "cleared", n)
+	}
 }
 
 // Name returns the service name
@@ -116,18 +155,7 @@ func (s *DiscoveryService) Start(ctx context.Context) error {
 
 	// Purge sticky session entries for any backend that goes offline. The purgeFn is
 	// nil when sticky sessions are disabled, making this callback a cheap no-op then.
-	s.healthChecker.SetUnhealthyCallback(health.UnhealthyCallbackFunc(func(ctx context.Context, _ *domain.Endpoint) {
-		fn := s.purgeDeadFn.Load()
-		if fn == nil {
-			return
-		}
-		routable, err := s.endpointRepo.GetRoutable(ctx)
-		if err != nil {
-			s.logger.Warn("Failed to fetch routable endpoints for sticky session purge", "error", err)
-			return
-		}
-		(*fn)(routable)
-	}))
+	s.healthChecker.SetUnhealthyCallback(health.UnhealthyCallbackFunc(s.onEndpointUnhealthy))
 
 	if err := s.healthChecker.StartChecking(ctx); err != nil {
 		return fmt.Errorf("failed to start health checker: %w", err)
@@ -168,6 +196,7 @@ func (s *DiscoveryService) Start(ctx context.Context) error {
 		}
 		s.modelDiscovery = discovery.NewModelDiscoveryService(client, s.endpointRepo, s.registry, discoveryConfig, s.logger)
 		s.modelDiscovery.SetSlotTable(s.slots)
+		s.modelDiscovery.SetCooldownStore(s.cooldowns)
 
 		// Set up recovery callback to trigger model discovery when endpoints recover
 		s.healthChecker.SetRecoveryCallback(health.RecoveryCallbackFunc(func(ctx context.Context, endpoint *domain.Endpoint) error {

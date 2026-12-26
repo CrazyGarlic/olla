@@ -24,6 +24,9 @@ const (
 	DefaultCheckInterval = 5 * time.Second
 	DefaultCheckTimeout  = 2 * time.Second
 	DefaultPriority      = 100
+
+	// defaultModelPath is the model listing path when neither config nor profile sets one.
+	defaultModelPath = "/v1/models"
 )
 
 type StaticEndpointRepository struct {
@@ -273,7 +276,7 @@ func (r *StaticEndpointRepository) applyProfileDefaults(endpointType, healthChec
 		healthCheckPath = "/"
 	}
 	if modelPath == "" {
-		modelPath = "/v1/models"
+		modelPath = defaultModelPath
 	}
 
 	return healthCheckPath, modelPath

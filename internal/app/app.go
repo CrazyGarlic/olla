@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/thushan/olla/internal/adapter/cooldown"
 	"github.com/thushan/olla/internal/adapter/proxy/slots"
 	"github.com/thushan/olla/internal/app/services"
 	"github.com/thushan/olla/internal/config"
@@ -44,6 +45,9 @@ func registerServices(manager *services.ServiceManager, cfg *config.Config, logg
 	// One slot table shared by discovery (which learns each box's slots), the
 	// proxy (which waits for a free slot) and the status page (which reports it).
 	slotTable := slots.New()
+	// One cooldown store shared by discovery (which clears marks), the proxy (which clears them when it marks a box offline) and the HTTP
+	// layer (which sets them and filters routing and listings by them).
+	cooldowns := cooldown.NewStore()
 
 	statsService := services.NewStatsService(logger)
 	if err := manager.Register(statsService); err != nil {
@@ -104,6 +108,7 @@ func registerServices(manager *services.ServiceManager, cfg *config.Config, logg
 			disc.SetStatsService(stats)
 		}
 		disc.SetSlotTable(slotTable)
+		disc.SetCooldownStore(cooldowns)
 	}
 
 	if proxy, err := registry.GetProxy(); err == nil {
@@ -111,6 +116,7 @@ func registerServices(manager *services.ServiceManager, cfg *config.Config, logg
 			proxy.SetStatsService(stats)
 		}
 		proxy.SetSlotTable(slotTable)
+		proxy.SetCooldownStore(cooldowns)
 		if disc, err := registry.GetDiscovery(); err == nil {
 			proxy.SetDiscoveryService(disc)
 			// SetPurgeDeadEndpointsFn is called inside ProxyServiceWrapper.Start() after
@@ -127,6 +133,7 @@ func registerServices(manager *services.ServiceManager, cfg *config.Config, logg
 			http.SetStatsService(stats)
 		}
 		http.SetSlotTable(slotTable)
+		http.SetCooldownStore(cooldowns)
 		if proxy, err := registry.GetProxy(); err == nil {
 			http.SetProxyService(proxy)
 		}
